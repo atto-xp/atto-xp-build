@@ -2,7 +2,8 @@
 
 Deterministic cross-platform build/package/release admission.
 
-**Status:** M0 seed; not a working platform or verified compiler-backed guest.
+**Status:** `cli/` is the `axp` command line, covering compile, build, run, smoke, vendoring and macOS ad-hoc packaging. Build it with `cargo build --release --manifest-path cli/Cargo.toml`. Release signing for iOS and Android is not implemented.
+
 
 ## Scope
 
@@ -19,7 +20,7 @@ Implement actual build tooling and receipt authentication, then signed iOS and A
 ## Project conventions
 
 - Language: **AttoLang**, source extension `.atto`. Legacy `.ores` and older repository naming remain compatibility concerns outside this seed.
-- Current status: **M0 SOURCE-ONLY / NOT IMPLEMENTED**. Source predicates are reference oracles, not native enforcement, a compiler pass or working UI framework.
+- Status per target, and what is not done: [STATUS.md](https://github.com/atto-xp/atto-xp-docs/blob/main/docs/STATUS.md). `.atto` files under `src/` are still pure policy references unless stated otherwise.
 - Every native mutation must execute on the platform UI thread, after fresh lifecycle/ownership and relevant permission checks. Messages carry serializable values only, never native views or functions.
 - Evidence classes are separate: source/host reference, ABI link, compiler-produced guest, simulator/emulator, and physical device. Zero-step CI is `NOT_EXECUTED`.
 
