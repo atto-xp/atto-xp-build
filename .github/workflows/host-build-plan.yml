@@ -1,0 +1,20 @@
+name: AttoXP build-plan host-only checks
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build-manifest-reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2, fixed upstream commit
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify exact PR source head
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - name: Verify manifest shape (NOT build/sign or native execution)
+        run: node --test tests/*.test.mjs

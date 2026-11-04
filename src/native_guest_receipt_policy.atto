@@ -1,0 +1,13 @@
+// Native guest artifact status reference, NOT a signature/provenance proof.
+define module native_guest_receipt_policy as
+  pub fnc may_execute(bool local_hash_matches, bool executable_regular,
+                      bool fixed_exit_oracle, bool native_target): bool {
+    return local_hash_matches && executable_regular &&
+      fixed_exit_oracle && native_target;
+  }
+  pub fnc self_check(): bool {
+    return may_execute(true,true,true,true) &&
+      !may_execute(false,true,true,true) &&
+      !may_execute(true,true,false,true);
+  }
+end

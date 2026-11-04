@@ -1,0 +1,16 @@
+// Reference to local artifact readback requirements; actual SHA-256 is
+// computed by host native tooling and must not be trusted from guest claims.
+define module artifact_integrity_policy as
+  pub fnc may_release(bool bytes_sha256_verified,
+                      bool compiler_source_pinned,
+                      bool native_link_executed,
+                      bool signed_bundle_verified): bool {
+    return bytes_sha256_verified && compiler_source_pinned &&
+      native_link_executed && signed_bundle_verified;
+  }
+  pub fnc self_check(): bool {
+    return may_release(true,true,true,true) &&
+      !may_release(false,true,true,true) &&
+      !may_release(true,true,false,true);
+  }
+end
