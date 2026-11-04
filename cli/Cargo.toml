@@ -1,0 +1,12 @@
+[package]
+name = "axp"
+version = "0.1.0"
+edition = "2021"
+description = "AttoXP command line: compile .atto guests, vendor runtime sources, build and smoke-test native apps"
+publish = false
+
+[[bin]]
+name = "axp"
+path = "src/main.rs"
+
+[dependencies]
