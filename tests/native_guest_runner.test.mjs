@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {mkdtempSync,writeFileSync,readFileSync,rmSync} from 'node:fs';
+import {mkdtempSync,writeFileSync,readFileSync,rmSync,chmodSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
@@ -30,4 +30,23 @@ test('denies invalid paths, SHA and out-of-range expected status',()=>{
  assert.throws(()=>runPinnedNativeFixture('/tmp','binary','not-digest'),/digest/);
  assert.throws(()=>runPinnedNativeFixture('/tmp','binary','0'.repeat(64),256),
    /invalid executable/);
+});
+
+test('private snapshot executes exact reverified bytes without inherited environment',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'attoxp-staging-'));
+ const original=process.env.ATTOXP_UNTRUSTED_ENV;
+ try {
+   const shell='#!/bin/sh\ncase "$0" in */attoxp-native-*/guest) ;; *) exit 41;; esac\n[ "${ATTOXP_UNTRUSTED_ENV-unset}" = unset ] || exit 41\nexit 42\n';
+   const file=join(dir,'fixture.sh');
+   writeFileSync(file,shell,{mode:0o700});
+   const sha=createHash('sha256').update(shell).digest('hex');
+   process.env.ATTOXP_UNTRUSTED_ENV='poisoned';
+   assert.equal(runPinnedNativeFixture(dir,'fixture.sh',sha).actualExit,42);
+   chmodSync(file,0o600);
+   assert.throws(()=>runPinnedNativeFixture(dir,'fixture.sh',sha),/executable/);
+ } finally {
+   if(original===undefined) delete process.env.ATTOXP_UNTRUSTED_ENV;
+   else process.env.ATTOXP_UNTRUSTED_ENV=original;
+   rmSync(dir,{recursive:true,force:true});
+ }
 });
