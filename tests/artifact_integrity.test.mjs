@@ -29,8 +29,12 @@ test('symlink escape, empty payload, traversal and non-file fail closed',()=>{
   mkdirSync(join(root,'sub'));
   writeFileSync(join(root,'empty'),'');
   symlinkSync('/etc/passwd',join(root,'escape'));
+  mkdirSync(join(root,'real'));
+  writeFileSync(join(root,'real','internal.bin'),'safe');
+  symlinkSync(join(root,'real'),join(root,'alias'));
   const hash='a'.repeat(64);
-  for(const file of ['../foo','/etc/passwd','sub','empty','escape','', 'sub/../../foo'])
+  for(const file of ['../foo','/etc/passwd','sub','empty','escape','', 'sub/../../foo',
+    './real/internal.bin','real/../real/internal.bin','alias/internal.bin','real//internal.bin'])
     assert.throws(()=>verifyLocalArtifact(root,file,hash),file);
   assert.throws(()=>verifyLocalArtifact(root,'empty','BAD'));
  }finally{rmSync(root,{recursive:true,force:true});}
