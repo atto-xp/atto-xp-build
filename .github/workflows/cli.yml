@@ -1,0 +1,23 @@
+name: axp CLI
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cli:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2, fixed upstream commit
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify exact source head
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - name: Unit tests
+        run: cargo test --manifest-path cli/Cargo.toml
+      - name: Release build without warnings
+        run: RUSTFLAGS="-D warnings" cargo build --release --manifest-path cli/Cargo.toml
