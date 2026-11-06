@@ -78,3 +78,66 @@ pub fn read_beneath(root: &Path, relative: &str) -> Result<Vec<u8>, String> {
         fs::read(&canonical).map_err(|e|e.to_string())
     }
 }
+
+
+#[cfg(all(test,target_os="linux"))]
+mod tests {
+    use super::read_beneath;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::{SystemTime,UNIX_EPOCH};
+
+    fn sandbox() -> std::path::PathBuf {
+        let stamp=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root=std::env::temp_dir().join(format!("axp-openat2-{}-{stamp}",std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn secure_read_accepts_regular_file_and_rejects_alias_or_parent_escape() {
+        let root=sandbox();
+        fs::write(root.join("trusted.atto"),b"trusted").unwrap();
+        symlink("trusted.atto",root.join("alias.atto")).unwrap();
+        assert_eq!(read_beneath(&root,"trusted.atto").unwrap(),b"trusted");
+        assert!(read_beneath(&root,"alias.atto").is_err());
+        assert!(read_beneath(&root,"../outside").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repeated_ancestor_symlink_swaps_never_read_outside_data() {
+        let root=sandbox();
+        let safe=root.join("safe");
+        let parked=root.join("parked");
+        let outside=root.join("outside");
+        fs::create_dir_all(&safe).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(safe.join("data.atto"),b"trusted").unwrap();
+        fs::write(outside.join("data.atto"),b"outside").unwrap();
+        let running=Arc::new(AtomicBool::new(true));
+        let worker_flag=running.clone();
+        let safe2=safe.clone();
+        let parked2=parked.clone();
+        let outside2=outside.clone();
+        let worker=thread::spawn(move||{
+            while worker_flag.load(Ordering::Relaxed){
+                fs::rename(&safe2,&parked2).unwrap();
+                symlink(&outside2,&safe2).unwrap();
+                fs::remove_file(&safe2).unwrap();
+                fs::rename(&parked2,&safe2).unwrap();
+            }
+        });
+        for _ in 0..500 {
+            if let Ok(bytes)=read_beneath(&root,"safe/data.atto") {
+                assert_eq!(bytes,b"trusted","symlink escape was admitted");
+            }
+        }
+        running.store(false,Ordering::Relaxed);
+        worker.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+}
