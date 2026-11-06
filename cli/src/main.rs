@@ -2,6 +2,7 @@
 mod sha256;
 mod strings;
 mod vendor_policy;
+mod source_manifest;
 
 use std::collections::HashSet;
 
@@ -137,10 +138,15 @@ fn gen_strings(input: &Path, output: &Path) -> Res {
 fn atto_files(dir: &Path, out: &mut Vec<PathBuf>) -> Res {
     let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for entry in entries {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        if path.is_dir() {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if kind.is_symlink() {
+            return Err(format!("symlink in AttoLang source tree: {}", path.display()));
+        }
+        if kind.is_dir() {
             atto_files(&path, out)?;
-        } else if path.extension().is_some_and(|x| x == "atto") {
+        } else if kind.is_file() && path.extension().is_some_and(|x| x == "atto") {
             out.push(path);
         }
     }
@@ -202,17 +208,14 @@ fn compile(opts: &Opts) -> Res {
 
     let mut sources = Vec::new();
     atto_files(&app, &mut sources)?;
-    let mut digest_input = Vec::new();
-    for source in &sources {
-        digest_input.extend_from_slice(&read(source)?);
-    }
+    let source_sha256 = source_manifest::digest_files(&app, &sources)?;
     let compiler_dir = compiler.parent().unwrap_or(Path::new("."));
     let provenance = format!(
-        "{{\n  \"schema\": \"attolang.atto-xp.guest-provenance/1\",\n  \"app\": \"{}\",\n  \"compilerBackend\": \"llvm\",\n  \"compilerSourceCommit\": \"{}\",\n  \"compilerBinarySha256\": \"{}\",\n  \"sourceSha256\": \"{}\",\n  \"irSha256\": \"{}\"\n}}\n",
+        "{{\n  \"schema\": \"attolang.atto-xp.guest-provenance/2\",\n  \"app\": \"{}\",\n  \"compilerBackend\": \"llvm\",\n  \"compilerSourceCommit\": \"{}\",\n  \"compilerBinarySha256\": \"{}\",\n  \"sourceHashFormat\": \"atto-xp-source-set-v2\",\n  \"sourceSha256\": \"{}\",\n  \"irSha256\": \"{}\"\n}}\n",
         json_escape(&name),
         git_head(compiler_dir).unwrap_or_else(|| "unknown".into()),
         sha256::hex(&read(&compiler)?),
-        sha256::hex(&digest_input),
+        source_sha256,
         sha256::hex(ir.as_bytes()),
     );
     write(&out_dir.join(format!("{name}.ll")), ir.as_bytes())?;
