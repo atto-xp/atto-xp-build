@@ -1,0 +1,58 @@
+name: AttoXP compiler source-binary attestation host verification and source mutation
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  signed-binding-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # pinned v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify exact Git head and source tree; record job identity
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git diff --quiet
+          git diff --cached --quiet
+          printf 'HEAD=%s\nTREE=%s\nRUN=%s\nATTEMPT=%s\n' \
+            "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          node --version
+      - name: Verify real Ed25519 signing, source/binary binding and hostile mutations
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test tests/compiler_provenance.test.mjs | tee "$RUNNER_TEMP/attestation-tests.log"
+          grep -F '# fail 0' "$RUNNER_TEMP/attestation-tests.log"
+          echo 'ATTOXP_SYNTHETIC_SIGNER_CRYPTO_VERIFIED=PASS'
+          echo 'ATTOXP_PRODUCTION_COMPILER_ATTESTATION=NOT_EXECUTED'
+      - name: Mutate real verifier signature check and require test failure
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -p "$work/lib" "$work/tests"
+          cp lib/compiler_provenance.mjs "$work/lib/"
+          cp tests/compiler_provenance.test.mjs "$work/tests/"
+          # Real-source mutation: bypass the Ed25519 verify() result.
+          sed -i 's/if (!verify(null,/if (false \&\& !verify(null,/' "$work/lib/compiler_provenance.mjs"
+          grep -F 'if (false && !verify(null,' "$work/lib/compiler_provenance.mjs"
+          status=0
+          node --test "$work/tests/compiler_provenance.test.mjs" >"$work/mutant.log" 2>&1 || status=$?
+          if test "$status" -eq 0; then
+            cat "$work/mutant.log"
+            echo 'ATTOXP_SIGNATURE_VERIFIER_MUTANT_SURVIVED' >&2
+            exit 1
+          fi
+          grep -F 'not ok' "$work/mutant.log"
+          grep -F 'signed payload byte mutation rejected' "$work/mutant.log"
+          echo 'ATTOXP_REAL_SOURCE_ED25519_BYPASS_MUTANT_KILLED=PASS'
+          echo 'ATTOXP_OFFICIAL_LLVM_COMPILER_GUEST=NOT_EXECUTED'
