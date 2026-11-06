@@ -1,0 +1,38 @@
+name: AttoXP formal release admission (host contract only)
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  release-solver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify exact source head
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - name: Execute Rust bounded reference admission tests
+        run: cargo test --manifest-path cli/Cargo.toml --test formal_admission
+      - name: Install signed Ubuntu Z3 package
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends z3
+          z3 --version
+      - name: Verify four UNSAT exclusions and expected SAT forged-compiler mutant
+        shell: bash
+        run: |
+          set -euo pipefail
+          result="$(z3 -smt2 formal/release_gate.smt2)"
+          expected="$(printf 'unsat\nunsat\nunsat\nunsat\nsat')"
+          if [[ "$result" != "$expected" ]]; then
+            printf 'expected:\n%s\nactual:\n%s\n' "$expected" "$result" >&2
+            exit 1
+          fi
+          echo "Z3 abstract release gate validated; NOT native signing or guest execution"
