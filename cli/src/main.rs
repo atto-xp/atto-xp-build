@@ -3,6 +3,8 @@ mod sha256;
 mod strings;
 mod vendor_policy;
 
+use std::collections::HashSet;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -230,8 +232,15 @@ fn vendor(opts: &Opts) -> Res {
         "check" => {
             let sums = read_text(&root.join("SHA256SUMS"))?;
             let mut count = 0;
+            let mut seen = HashSet::new();
             for line in sums.lines() {
                 let (want, rel) = line.split_once("  ").ok_or(format!("bad SHA256SUMS line: {line}"))?;
+                if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+                    return Err(format!("invalid vendor SHA256 digest for {rel}"));
+                }
+                if !seen.insert(rel.to_string()) {
+                    return Err(format!("duplicate vendored path: {rel}"));
+                }
                 if !vendor_policy::safe_relative_file(rel) {
                     return Err(format!("unsafe vendored file path: {rel}"));
                 }
@@ -240,11 +249,16 @@ fn vendor(opts: &Opts) -> Res {
                 if !canonical_file.starts_with(&canonical_root) {
                     return Err(format!("vendored path escapes root: {rel}"));
                 }
+                vendor_policy::reject_symlink_components(&root, rel)?;
+                if !canonical_file.is_file() {
+                    return Err(format!("vendored entry is not a regular file: {rel}"));
+                }
                 if sha256::hex(&read(&canonical_file)?) != want {
                     return Err(format!("vendored file modified: {rel}"));
                 }
                 count += 1;
             }
+            if count == 0 { return Err("no vendored files to verify".into()); }
             println!("axp: {count} vendored files match SHA256SUMS");
             Ok(())
         }
@@ -252,12 +266,16 @@ fn vendor(opts: &Opts) -> Res {
             let workspace = workspace(opts, &repo)?;
             let manifest = read_text(&root.join("vendor.txt"))?;
             let mut sums = String::new();
+            let mut seen_paths = HashSet::new();
             let mut locks: Vec<String> = Vec::new();
             for line in manifest.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
                 let (source, path) = line.split_once(' ').ok_or(format!("bad vendor.txt line: {line}"))?;
                 if !vendor_policy::safe_relative_file(source) || source.contains('/') ||
                     !vendor_policy::safe_relative_file(path) {
                     return Err(format!("unsafe vendor manifest path: {source} {path}"));
+                }
+                if !seen_paths.insert(format!("{source}/{path}")) {
+                    return Err(format!("duplicate vendor manifest source: {source}/{path}"));
                 }
                 let source_dir = workspace.join(source);
                 if git_dirty(&source_dir) {
@@ -273,6 +291,8 @@ fn vendor(opts: &Opts) -> Res {
                 if !source_file.starts_with(&source_root) {
                     return Err(format!("source path escapes repository: {path}"));
                 }
+                vendor_policy::reject_symlink_components(&source_dir, path)?;
+                if !source_file.is_file() { return Err(format!("vendor source not a regular file: {path}")); }
                 let data = read(&source_file)?;
                 let rel = format!("{source}/{path}");
                 let destination = root.join(&rel);
