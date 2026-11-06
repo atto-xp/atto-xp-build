@@ -2,6 +2,8 @@
 //! No filesystem access: a lexical gate is necessary but not sufficient for
 //! preventing symlink escape (callers must enforce canonical path containment).
 use std::path::{Component, Path};
+use std::fs;
+
 
 pub fn safe_relative_file(value: &str) -> bool {
     if value.is_empty() || value.contains('\\') || value.contains(':')
@@ -11,6 +13,25 @@ pub fn safe_relative_file(value: &str) -> bool {
         return false;
     }
     Path::new(value).components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// Reject symlinks at *every* component, not only paths outside the root.
+pub fn reject_symlink_components(root: &Path, rel: &str) -> Result<(), String> {
+    if !safe_relative_file(rel) {
+        return Err(format!("unsafe relative path: {rel}"));
+    }
+    if fs::symlink_metadata(root).map_err(|e| e.to_string())?.file_type().is_symlink() {
+        return Err(format!("symlinked vendor root: {}", root.display()));
+    }
+    let mut current = root.to_path_buf();
+    for part in rel.split('/') {
+        current.push(part);
+        let meta = fs::symlink_metadata(&current).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("symlink in vendor path: {}", current.display()));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
