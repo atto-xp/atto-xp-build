@@ -275,7 +275,19 @@ fn vendor(opts: &Opts) -> Res {
                 }
                 let data = read(&source_file)?;
                 let rel = format!("{source}/{path}");
-                write(&root.join(&rel), &data)?;
+                let destination = root.join(&rel);
+                let parent = destination.parent().ok_or("vendor destination has no parent")?;
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                let canonical_root = fs::canonicalize(&root).map_err(|e| e.to_string())?;
+                let canonical_parent = fs::canonicalize(parent).map_err(|e| e.to_string())?;
+                if !canonical_parent.starts_with(&canonical_root) {
+                    return Err(format!("vendor destination escapes root: {rel}"));
+                }
+                if fs::symlink_metadata(&destination)
+                    .map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                    return Err(format!("vendor destination is a symlink: {rel}"));
+                }
+                write(&destination, &data)?;
                 sums += &format!("{}  {rel}\n", sha256::hex(&data));
             }
             write(&root.join("SHA256SUMS"), sums.as_bytes())?;
