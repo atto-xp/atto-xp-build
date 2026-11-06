@@ -3,9 +3,11 @@
 //! held by a trusted caller. Non-Linux fallback is explicitly not race-proof.
 //! This module does NOT make destination writes or git worktree checks atomic.
 
-use std::fs::{self, File};
-use std::io::Read;
 use std::path::Path;
+#[cfg(target_os="linux")]
+use std::{fs::File, io::Read};
+#[cfg(not(target_os="linux"))]
+use std::fs;
 use crate::vendor_policy;
 
 #[cfg(target_os="linux")]
