@@ -16,5 +16,7 @@ jobs:
         env:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - name: Prove bounded actual artifact-byte admission with source mutants
+        run: node formal/artifact_admission_model_check.mjs
       - name: Verify manifest shape (NOT build/sign or native execution)
         run: node --test tests/*.test.mjs
