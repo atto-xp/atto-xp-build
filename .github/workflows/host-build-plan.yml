@@ -7,7 +7,7 @@ permissions:
 jobs:
   build-manifest-reference:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2, fixed upstream commit
         with:
@@ -16,6 +16,25 @@ jobs:
         env:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - name: SMT artifact digest, path, size, and provenance separation
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y z3
+          version="$(z3 -version)"
+          test "$version" = 'Z3 version 4.8.12 - 64 bit' || {
+            echo "Unreviewed solver version $version" >&2
+            exit 78
+          }
+          sha256sum "$(command -v z3)"
+          actual="$(z3 -smt2 formal/local_artifact_admission.smt2)"
+          expected="$(printf 'unsat\nunsat\nunsat\nunsat\nunsat\nunsat\nsat\nsat')"
+          if [ "$actual" != "$expected" ]; then
+            printf 'SMT proof or deliberate bypass mismatch:\n%s\n' "$actual" >&2
+            exit 1
+          fi
+          echo 'SMT_REFERENCE=PASS; REAL_SOURCE_MUTATION=SEPARATE; ORIGIN_PROOF=NOT_EXECUTED'
       - name: Prove bounded actual artifact-byte admission with source mutants
         run: node formal/artifact_admission_model_check.mjs
       - name: Verify manifest shape (NOT build/sign or native execution)
