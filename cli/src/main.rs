@@ -1,6 +1,7 @@
 //! `axp`: the AttoXP command line.
 mod sha256;
 mod strings;
+mod vendor_policy;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -231,7 +232,15 @@ fn vendor(opts: &Opts) -> Res {
             let mut count = 0;
             for line in sums.lines() {
                 let (want, rel) = line.split_once("  ").ok_or(format!("bad SHA256SUMS line: {line}"))?;
-                if sha256::hex(&read(&root.join(rel))?) != want {
+                if !vendor_policy::safe_relative_file(rel) {
+                    return Err(format!("unsafe vendored file path: {rel}"));
+                }
+                let canonical_root = fs::canonicalize(&root).map_err(|e| e.to_string())?;
+                let canonical_file = fs::canonicalize(root.join(rel)).map_err(|e| e.to_string())?;
+                if !canonical_file.starts_with(&canonical_root) {
+                    return Err(format!("vendored path escapes root: {rel}"));
+                }
+                if sha256::hex(&read(&canonical_file)?) != want {
                     return Err(format!("vendored file modified: {rel}"));
                 }
                 count += 1;
@@ -246,6 +255,10 @@ fn vendor(opts: &Opts) -> Res {
             let mut locks: Vec<String> = Vec::new();
             for line in manifest.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
                 let (source, path) = line.split_once(' ').ok_or(format!("bad vendor.txt line: {line}"))?;
+                if !vendor_policy::safe_relative_file(source) || source.contains('/') ||
+                    !vendor_policy::safe_relative_file(path) {
+                    return Err(format!("unsafe vendor manifest path: {source} {path}"));
+                }
                 let source_dir = workspace.join(source);
                 if git_dirty(&source_dir) {
                     return Err(format!("{source} has uncommitted changes; commit before vendoring"));
@@ -255,7 +268,12 @@ fn vendor(opts: &Opts) -> Res {
                 if !locks.contains(&entry) {
                     locks.push(entry);
                 }
-                let data = read(&source_dir.join(path))?;
+                let source_root = fs::canonicalize(&source_dir).map_err(|e| e.to_string())?;
+                let source_file = fs::canonicalize(source_dir.join(path)).map_err(|e| e.to_string())?;
+                if !source_file.starts_with(&source_root) {
+                    return Err(format!("source path escapes repository: {path}"));
+                }
+                let data = read(&source_file)?;
                 let rel = format!("{source}/{path}");
                 write(&root.join(&rel), &data)?;
                 sums += &format!("{}  {rel}\n", sha256::hex(&data));
