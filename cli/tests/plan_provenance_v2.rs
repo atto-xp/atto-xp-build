@@ -104,6 +104,28 @@ fn legacy_duplicate_unknown_reordered_or_forged_metadata_is_denied() {
 }
 
 #[test]
+fn git_status_failure_with_empty_stdout_must_not_approve_build_plan() {
+    // A broken index causes git status --porcelain to exit nonzero with empty
+    // stdout, while rev-parse HEAD can still succeed. No fail-open plans.
+    let (root, app, _) = fixture();
+    let broken_index = root.join("unreadable-index-directory");
+    fs::create_dir_all(&broken_index).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_axp"))
+        .args(["plan", "--target", "ios-sim", "--app"])
+        .arg(&app)
+        .env("GIT_INDEX_FILE", &broken_index)
+        .output().unwrap();
+    rejected(&output);
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("clean committed app and provenance tree"),
+        "a failed git status must fail closed, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn tampered_source_ir_or_dirty_worktree_cannot_reuse_valid_receipt() {
     let (root, app, guest) = fixture();
     fs::write(app.join("main.atto"), b"pub fnc main(): int { return 41; }\n").unwrap();
