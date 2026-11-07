@@ -126,6 +126,32 @@ fn git_status_failure_with_empty_stdout_must_not_approve_build_plan() {
 }
 
 #[test]
+fn git_environment_cannot_redirect_plan_identity() {
+    // These overrides are syntactically valid and still allow git status to
+    // succeed, yet would let an attacker choose repository metadata externally.
+    let (root, app, _) = fixture();
+    for (key, val) in [
+        ("GIT_DIR", root.join(".git")),
+        ("GIT_WORK_TREE", root.clone()),
+        ("GIT_INDEX_FILE", root.join(".git/index")),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_axp"))
+            .args(["plan", "--target", "ios-sim", "--app"])
+            .arg(&app)
+            .env(key, val)
+            .output().unwrap();
+        rejected(&output);
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("forbids Git identity environment override"),
+            "{key} was not denied as an identity override: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn tampered_source_ir_or_dirty_worktree_cannot_reuse_valid_receipt() {
     let (root, app, guest) = fixture();
     fs::write(app.join("main.atto"), b"pub fnc main(): int { return 41; }\n").unwrap();
