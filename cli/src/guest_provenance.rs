@@ -18,7 +18,7 @@ fn field(line: &str, key: &str, last: bool) -> Result<String, String> {
         .strip_prefix(&prefix)
         .and_then(|s| s.strip_suffix(suffix))
         .ok_or_else(|| format!("noncanonical provenance field {key}"))?;
-    if value.contains(['"', '\\']) || value.bytes().any(|b| b < 0x20 || b >= 0x7f) {
+    if value.chars().any(|c| c == '"' || c == '\\') || value.bytes().any(|b| b < 0x20 || b >= 0x7f) {
         return Err(format!("unsafe provenance value {key}"));
     }
     Ok(value.to_owned())
