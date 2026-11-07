@@ -3,6 +3,7 @@ mod sha256;
 mod strings;
 mod vendor_policy;
 mod source_manifest;
+mod guest_provenance;
 
 use std::collections::HashSet;
 
@@ -526,18 +527,25 @@ fn plan(opts: &Opts) -> Res {
     let tree = capture(Command::new("git").arg("-C").arg(repo).args(["rev-parse", "HEAD^{tree}"]))?;
     let guest_dir = repo.join("guest");
     let provenance = read_text(&guest_dir.join(format!("{name}.provenance.json")))?;
-    let field = |key: &str| -> Res<String> {
-        let tag = format!("\"{key}\": \"");
-        let start = provenance.find(&tag).ok_or(format!("provenance lacks {key}"))? + tag.len();
-        let rest = &provenance[start..];
-        Ok(rest[..rest.find('"').ok_or("bad provenance")?].to_string())
-    };
+    // Host-side source and committed IR integrity checks. This is NOT an
+    // approved compiler binary receipt and never upgrades the guest stage.
+    let evidence = guest_provenance::parse_generated(&provenance, &name)?;
+    let mut sources = Vec::new();
+    atto_files(&app, &mut sources)?;
+    let observed_source = source_manifest::digest_files(&app, &sources)?;
+    if observed_source != evidence.source_sha256 {
+        return Err("AttoLang source tree does not match v2 provenance".into());
+    }
+    let ir = read(&guest_dir.join(format!("{name}.ll")))?;
+    if sha256::hex(&ir) != evidence.ir_sha256 {
+        return Err("committed guest IR does not match v2 provenance".into());
+    }
     println!(
         "{{\"schema\":\"attolang.atto-xp.build-plan/1\",\"target\":\"{target}\",\"abi\":{{\"major\":1,\"minor\":0}},\"source\":{{\"entry\":\"apps/{name}/main.atto\",\"commit\":\"{commit}\",\"tree\":\"{}\",\"fixtureSha256\":\"{}\"}},\"compiler\":{{\"backend\":\"llvm\",\"sourceCommit\":\"{}\",\"binarySha256\":\"{}\"}},\"delivery\":{{\"kind\":\"bundled-aot\",\"downloadedExecutableCode\":false,\"signatureRequired\":true}},\"permissions\":{{\"network\":false,\"camera\":false,\"location\":false}}}}",
         tree.trim(),
-        field("sourceSha256")?,
-        field("compilerSourceCommit")?,
-        field("compilerBinarySha256")?,
+        evidence.source_sha256,
+        evidence.compiler_source_commit,
+        evidence.compiler_binary_sha256,
     );
     Ok(())
 }
