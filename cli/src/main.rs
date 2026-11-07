@@ -126,7 +126,9 @@ fn git_dirty(dir: &Path) -> bool {
         .arg(dir)
         .args(["status", "--porcelain"])
         .output()
-        .map(|o| !o.stdout.is_empty())
+        // An unsuccessful git status is not evidence of a clean worktree.
+        // A damaged/unreadable index may fail with empty stdout.
+        .map(|o| !o.status.success() || !o.stdout.is_empty())
         .unwrap_or(true)
 }
 
