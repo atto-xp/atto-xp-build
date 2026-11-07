@@ -152,6 +152,37 @@ fn git_environment_cannot_redirect_plan_identity() {
 }
 
 #[test]
+fn ignored_untracked_inputs_cannot_claim_the_committed_git_tree() {
+    // Git status --porcelain is empty for ignored untracked files. The exact
+    // committed Git blob must exist for every input to an evidence claim.
+    for relative in [
+        "apps/counter/main.atto",
+        "guest/counter.ll",
+        "guest/counter.provenance.json",
+    ] {
+        let (root, app, _) = fixture();
+        fs::write(root.join(".gitignore"), format!("{relative}\n")).unwrap();
+        git(&root, &["rm", "--cached", "--quiet", "--", relative]);
+        commit(&root);
+
+        let status = Command::new("git").arg("-C").arg(&root)
+            .args(["status", "--porcelain"]).output().unwrap();
+        assert!(status.status.success());
+        assert!(status.stdout.is_empty(),
+            "the ignored input should not be seen by git status: {relative}");
+        let output = plan(&app);
+        rejected(&output);
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("input is ignored, untracked, or differs from HEAD"),
+            "an ignored/untracked file was not rejected: {relative}, {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn tampered_source_ir_or_dirty_worktree_cannot_reuse_valid_receipt() {
     let (root, app, guest) = fixture();
     fs::write(app.join("main.atto"), b"pub fnc main(): int { return 41; }\n").unwrap();
