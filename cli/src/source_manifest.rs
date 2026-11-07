@@ -26,7 +26,11 @@ pub fn digest_entries(entries: &[(String, Vec<u8>)]) -> Result<String, String> {
     Ok(sha256::hex(&payload))
 }
 
-pub fn digest_files(root: &Path, sources: &[PathBuf]) -> Result<String, String> {
+/// Hash the exact bytes supplied to the verifier, never re-opening files
+/// after a Git-byte check. The captured data, not a later filesystem read,
+/// becomes the source-set digest in a provenance admission decision.
+pub fn digest_files_with<F>(root: &Path, sources: &[PathBuf], mut verify: F) -> Result<String, String>
+where F: FnMut(&Path, &[u8]) -> Result<(), String> {
     let mut entries = Vec::new();
     for source in sources {
         let meta = fs::symlink_metadata(source).map_err(|e| e.to_string())?;
@@ -43,9 +47,17 @@ pub fn digest_files(root: &Path, sources: &[PathBuf]) -> Result<String, String> 
             }
         }
         let data = fs::read(source).map_err(|e| e.to_string())?;
+        verify(source, &data)?;
         entries.push((parts.join("/"), data));
     }
     digest_entries(&entries)
+}
+
+/// Regular compilation requires only a canonical source-set digest. Plan
+/// validation uses digest_files_with to verify Git identity and hash the same
+/// immutable in-memory byte snapshot.
+pub fn digest_files(root: &Path, sources: &[PathBuf]) -> Result<String, String> {
+    digest_files_with(root, sources, |_, _| Ok(()))
 }
 
 #[cfg(test)]
