@@ -530,6 +530,43 @@ fn reject_git_identity_overrides() -> Res {
     Ok(())
 }
 
+/// Bind source, LLVM IR, and provenance bytes to paths in the exact HEAD
+/// tree. A clean git status is insufficient: ignored files can be untracked
+/// yet copied into an otherwise valid-looking provenance digest.
+fn require_committed_file(repo: &Path, path: &Path, bytes: &[u8]) -> Res {
+    use std::path::Component;
+
+    let rel = path.strip_prefix(repo)
+        .map_err(|_| format!("file outside app checkout: {}", path.display()))?;
+    let mut parts = Vec::new();
+    for part in rel.components() {
+        match part {
+            Component::Normal(name) => {
+                parts.push(name.to_str().ok_or("non-UTF8 committed file path")?.to_owned());
+            }
+            _ => return Err(format!("invalid committed file path: {}", rel.display())),
+        }
+    }
+    if parts.is_empty() {
+        return Err("empty committed file path".into());
+    }
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(format!("committed input is not a regular file: {}", rel.display()));
+    }
+    let git_path = format!("HEAD:{}", parts.join("/"));
+    let output = Command::new("git").arg("-C").arg(repo)
+        .arg("show").arg(&git_path).output()
+        .map_err(|e| format!("unable to inspect committed {git_path}: {e}"))?;
+    if !output.status.success() || output.stdout != bytes {
+        return Err(format!(
+            "input is ignored, untracked, or differs from HEAD: {}", rel.display()
+        ));
+    }
+    Ok(())
+}
+
 fn plan(opts: &Opts) -> Res {
     opts.only(&["target", "app"])?;
     let target = match opts.need("target")? {
@@ -547,17 +584,27 @@ fn plan(opts: &Opts) -> Res {
     let commit = git_head(repo).ok_or("app is not in a git checkout")?;
     let tree = capture(Command::new("git").arg("-C").arg(repo).args(["rev-parse", "HEAD^{tree}"]))?;
     let guest_dir = repo.join("guest");
-    let provenance = read_text(&guest_dir.join(format!("{name}.provenance.json")))?;
+    let provenance_path = guest_dir.join(format!("{name}.provenance.json"));
+    let provenance_bytes = read(&provenance_path)?;
+    require_committed_file(repo, &provenance_path, &provenance_bytes)?;
+    let provenance = String::from_utf8(provenance_bytes)
+        .map_err(|_| "non-UTF8 guest provenance".to_string())?;
     // Host-side source and committed IR integrity checks. This is NOT an
     // approved compiler binary receipt and never upgrades the guest stage.
     let evidence = guest_provenance::parse_generated(&provenance, &name)?;
     let mut sources = Vec::new();
     atto_files(&app, &mut sources)?;
+    for source in &sources {
+        let bytes = read(source)?;
+        require_committed_file(repo, source, &bytes)?;
+    }
     let observed_source = source_manifest::digest_files(&app, &sources)?;
     if observed_source != evidence.source_sha256 {
         return Err("AttoLang source tree does not match v2 provenance".into());
     }
-    let ir = read(&guest_dir.join(format!("{name}.ll")))?;
+    let ir_path = guest_dir.join(format!("{name}.ll"));
+    let ir = read(&ir_path)?;
+    require_committed_file(repo, &ir_path, &ir)?;
     if sha256::hex(&ir) != evidence.ir_sha256 {
         return Err("committed guest IR does not match v2 provenance".into());
     }
