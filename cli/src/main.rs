@@ -523,6 +523,9 @@ fn plan(opts: &Opts) -> Res {
     let app = fs::canonicalize(opts.need("app")?).map_err(|e| format!("--app: {e}"))?;
     let name = app.file_name().ok_or("app dir has no name")?.to_string_lossy().into_owned();
     let repo = app.parent().and_then(Path::parent).ok_or("cannot find the app's repo")?;
+    if git_dirty(repo) {
+        return Err("build plan requires a clean committed app and provenance tree".into());
+    }
     let commit = git_head(repo).ok_or("app is not in a git checkout")?;
     let tree = capture(Command::new("git").arg("-C").arg(repo).args(["rev-parse", "HEAD^{tree}"]))?;
     let guest_dir = repo.join("guest");
