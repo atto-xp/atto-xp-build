@@ -18,8 +18,13 @@ jobs:
         shell: bash
         env:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          printf 'ATTOXP_CLI_HEAD=%s\n' "$(git rev-parse HEAD)"
+          printf 'ATTOXP_CLI_TREE=%s\n' "$(git rev-parse 'HEAD^{tree}')"
+          printf 'ATTOXP_CLI_RUN_ATTEMPT=%s\n' "$GITHUB_RUN_ATTEMPT"
       - name: Unit tests
-        run: cargo test --manifest-path cli/Cargo.toml
+        run: cargo test --locked --manifest-path cli/Cargo.toml
       - name: Release build without warnings
-        run: RUSTFLAGS="-D warnings" cargo build --release --manifest-path cli/Cargo.toml
+        run: RUSTFLAGS="-D warnings" cargo build --locked --release --manifest-path cli/Cargo.toml
