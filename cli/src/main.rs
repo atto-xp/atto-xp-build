@@ -515,6 +515,21 @@ fn new_app(opts: &Opts) -> Res {
     Ok(())
 }
 
+/// Git plumbing variables can redirect status/HEAD to an unrelated repository
+/// or index, allowing a clean but false source commit/tree to be reported.
+/// Release build plans must derive identity solely from the app checkout.
+fn reject_git_identity_overrides() -> Res {
+    if let Some((name, _)) = std::env::vars_os()
+        .find(|(name, _)| name.to_string_lossy().starts_with("GIT_"))
+    {
+        return Err(format!(
+            "build plan forbids Git identity environment override: {}",
+            name.to_string_lossy()
+        ));
+    }
+    Ok(())
+}
+
 fn plan(opts: &Opts) -> Res {
     opts.only(&["target", "app"])?;
     let target = match opts.need("target")? {
@@ -528,6 +543,7 @@ fn plan(opts: &Opts) -> Res {
     if git_dirty(repo) {
         return Err("build plan requires a clean committed app and provenance tree".into());
     }
+    reject_git_identity_overrides()?;
     let commit = git_head(repo).ok_or("app is not in a git checkout")?;
     let tree = capture(Command::new("git").arg("-C").arg(repo).args(["rev-parse", "HEAD^{tree}"]))?;
     let guest_dir = repo.join("guest");
