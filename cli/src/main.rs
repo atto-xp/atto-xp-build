@@ -595,11 +595,9 @@ fn plan(opts: &Opts) -> Res {
     let evidence = guest_provenance::parse_generated(&provenance, &name)?;
     let mut sources = Vec::new();
     atto_files(&app, &mut sources)?;
-    for source in &sources {
-        let bytes = read(source)?;
-        require_committed_file(repo, &commit, source, &bytes)?;
-    }
-    let observed_source = source_manifest::digest_files(&app, &sources)?;
+    let observed_source = source_manifest::digest_files_with(&app, &sources, |source, bytes| {
+        require_committed_file(repo, &commit, source, bytes)
+    })?;
     if observed_source != evidence.source_sha256 {
         return Err("AttoLang source tree does not match v2 provenance".into());
     }
