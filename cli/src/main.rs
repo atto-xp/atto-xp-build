@@ -1,6 +1,10 @@
 //! `axp`: the AttoXP command line.
 mod sha256;
 mod strings;
+mod vendor_policy;
+mod source_manifest;
+
+use std::collections::HashSet;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -134,10 +138,15 @@ fn gen_strings(input: &Path, output: &Path) -> Res {
 fn atto_files(dir: &Path, out: &mut Vec<PathBuf>) -> Res {
     let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for entry in entries {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        if path.is_dir() {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if kind.is_symlink() {
+            return Err(format!("symlink in AttoLang source tree: {}", path.display()));
+        }
+        if kind.is_dir() {
             atto_files(&path, out)?;
-        } else if path.extension().is_some_and(|x| x == "atto") {
+        } else if kind.is_file() && path.extension().is_some_and(|x| x == "atto") {
             out.push(path);
         }
     }
@@ -199,17 +208,14 @@ fn compile(opts: &Opts) -> Res {
 
     let mut sources = Vec::new();
     atto_files(&app, &mut sources)?;
-    let mut digest_input = Vec::new();
-    for source in &sources {
-        digest_input.extend_from_slice(&read(source)?);
-    }
+    let source_sha256 = source_manifest::digest_files(&app, &sources)?;
     let compiler_dir = compiler.parent().unwrap_or(Path::new("."));
     let provenance = format!(
-        "{{\n  \"schema\": \"attolang.atto-xp.guest-provenance/1\",\n  \"app\": \"{}\",\n  \"compilerBackend\": \"llvm\",\n  \"compilerSourceCommit\": \"{}\",\n  \"compilerBinarySha256\": \"{}\",\n  \"sourceSha256\": \"{}\",\n  \"irSha256\": \"{}\"\n}}\n",
+        "{{\n  \"schema\": \"attolang.atto-xp.guest-provenance/2\",\n  \"app\": \"{}\",\n  \"compilerBackend\": \"llvm\",\n  \"compilerSourceCommit\": \"{}\",\n  \"compilerBinarySha256\": \"{}\",\n  \"sourceHashFormat\": \"atto-xp-source-set-v2\",\n  \"sourceSha256\": \"{}\",\n  \"irSha256\": \"{}\"\n}}\n",
         json_escape(&name),
         git_head(compiler_dir).unwrap_or_else(|| "unknown".into()),
         sha256::hex(&read(&compiler)?),
-        sha256::hex(&digest_input),
+        source_sha256,
         sha256::hex(ir.as_bytes()),
     );
     write(&out_dir.join(format!("{name}.ll")), ir.as_bytes())?;
@@ -229,13 +235,33 @@ fn vendor(opts: &Opts) -> Res {
         "check" => {
             let sums = read_text(&root.join("SHA256SUMS"))?;
             let mut count = 0;
+            let mut seen = HashSet::new();
             for line in sums.lines() {
                 let (want, rel) = line.split_once("  ").ok_or(format!("bad SHA256SUMS line: {line}"))?;
-                if sha256::hex(&read(&root.join(rel))?) != want {
+                if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+                    return Err(format!("invalid vendor SHA256 digest for {rel}"));
+                }
+                if !seen.insert(rel.to_string()) {
+                    return Err(format!("duplicate vendored path: {rel}"));
+                }
+                if !vendor_policy::safe_relative_file(rel) {
+                    return Err(format!("unsafe vendored file path: {rel}"));
+                }
+                let canonical_root = fs::canonicalize(&root).map_err(|e| e.to_string())?;
+                let canonical_file = fs::canonicalize(root.join(rel)).map_err(|e| e.to_string())?;
+                if !canonical_file.starts_with(&canonical_root) {
+                    return Err(format!("vendored path escapes root: {rel}"));
+                }
+                vendor_policy::reject_symlink_components(&root, rel)?;
+                if !canonical_file.is_file() {
+                    return Err(format!("vendored entry is not a regular file: {rel}"));
+                }
+                if sha256::hex(&read(&canonical_file)?) != want {
                     return Err(format!("vendored file modified: {rel}"));
                 }
                 count += 1;
             }
+            if count == 0 { return Err("no vendored files to verify".into()); }
             println!("axp: {count} vendored files match SHA256SUMS");
             Ok(())
         }
@@ -243,9 +269,17 @@ fn vendor(opts: &Opts) -> Res {
             let workspace = workspace(opts, &repo)?;
             let manifest = read_text(&root.join("vendor.txt"))?;
             let mut sums = String::new();
+            let mut seen_paths = HashSet::new();
             let mut locks: Vec<String> = Vec::new();
             for line in manifest.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
                 let (source, path) = line.split_once(' ').ok_or(format!("bad vendor.txt line: {line}"))?;
+                if !vendor_policy::safe_relative_file(source) || source.contains('/') ||
+                    !vendor_policy::safe_relative_file(path) {
+                    return Err(format!("unsafe vendor manifest path: {source} {path}"));
+                }
+                if !seen_paths.insert(format!("{source}/{path}")) {
+                    return Err(format!("duplicate vendor manifest source: {source}/{path}"));
+                }
                 let source_dir = workspace.join(source);
                 if git_dirty(&source_dir) {
                     return Err(format!("{source} has uncommitted changes; commit before vendoring"));
@@ -255,9 +289,28 @@ fn vendor(opts: &Opts) -> Res {
                 if !locks.contains(&entry) {
                     locks.push(entry);
                 }
-                let data = read(&source_dir.join(path))?;
+                let source_root = fs::canonicalize(&source_dir).map_err(|e| e.to_string())?;
+                let source_file = fs::canonicalize(source_dir.join(path)).map_err(|e| e.to_string())?;
+                if !source_file.starts_with(&source_root) {
+                    return Err(format!("source path escapes repository: {path}"));
+                }
+                vendor_policy::reject_symlink_components(&source_dir, path)?;
+                if !source_file.is_file() { return Err(format!("vendor source not a regular file: {path}")); }
+                let data = read(&source_file)?;
                 let rel = format!("{source}/{path}");
-                write(&root.join(&rel), &data)?;
+                let destination = root.join(&rel);
+                let parent = destination.parent().ok_or("vendor destination has no parent")?;
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                let canonical_root = fs::canonicalize(&root).map_err(|e| e.to_string())?;
+                let canonical_parent = fs::canonicalize(parent).map_err(|e| e.to_string())?;
+                if !canonical_parent.starts_with(&canonical_root) {
+                    return Err(format!("vendor destination escapes root: {rel}"));
+                }
+                if fs::symlink_metadata(&destination)
+                    .map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                    return Err(format!("vendor destination is a symlink: {rel}"));
+                }
+                write(&destination, &data)?;
                 sums += &format!("{}  {rel}\n", sha256::hex(&data));
             }
             write(&root.join("SHA256SUMS"), sums.as_bytes())?;
