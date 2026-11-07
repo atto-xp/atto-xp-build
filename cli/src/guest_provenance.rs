@@ -137,11 +137,15 @@ mod tests {
     #[test]
     fn reject_noncanonical_hashes() {
         let p = valid();
+        let a = "a".repeat(40);
+        let b = "b".repeat(64);
+        let c = "c".repeat(64);
+        let d = "d".repeat(64);
         for changed in [
-            p.replace(&"a".repeat(40), &"a".repeat(39)),
-            p.replace(&"b".repeat(64), &"B".repeat(64)),
-            p.replace(&"c".repeat(64), &"g".repeat(64)),
-            p.replace(&"d".repeat(64), ""),
+            p.replace(a.as_str(), "a"),
+            p.replace(b.as_str(), "B"),
+            p.replace(c.as_str(), "g"),
+            p.replace(d.as_str(), ""),
         ] {
             assert!(parse_generated(&changed, "counter").is_err());
         }
