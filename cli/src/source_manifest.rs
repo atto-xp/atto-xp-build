@@ -84,6 +84,47 @@ mod tests {
         assert_eq!(digest_entries(&a).unwrap(),digest_entries(&b).unwrap());
     }
     #[test]
+    fn validated_bytes_are_exactly_the_bytes_hashed_even_after_mutation() {
+        use super::digest_files_with;
+        use std::{fs, path::PathBuf};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "attoxp-source-snapshot-{}-{stamp}-{}",
+            std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let file: PathBuf = root.join("main.atto");
+        fs::write(&file, b"original").unwrap();
+
+        let mut checks = 0usize;
+        let observed = digest_files_with(&root, &[file.clone()], |path, verified| {
+            checks += 1;
+            assert_eq!(path, file.as_path());
+            assert_eq!(verified, b"original");
+            // Mutate the source after the verifier accepted these bytes.
+            // The admitted digest must never reflect a second filesystem read.
+            fs::write(path, b"changed").unwrap();
+            Ok(())
+        }).unwrap();
+        assert_eq!(checks, 1);
+        assert_eq!(observed, digest_entries(&[
+            ("main.atto".into(), b"original".to_vec())
+        ]).unwrap());
+        assert_ne!(observed, digest_entries(&[
+            ("main.atto".into(), b"changed".to_vec())
+        ]).unwrap());
+
+        let refused = digest_files_with(&root, &[file], |_, _| {
+            Err("Git source bytes mismatch".into())
+        });
+        assert!(refused.is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn duplicate_and_empty_sources_fail_closed() {
         assert!(digest_entries(&[]).is_err());
         assert!(digest_entries(&[("a.atto".into(),b"1".to_vec()),
