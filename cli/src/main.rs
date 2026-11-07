@@ -533,7 +533,7 @@ fn reject_git_identity_overrides() -> Res {
 /// Bind source, LLVM IR, and provenance bytes to paths in the exact HEAD
 /// tree. A clean git status is insufficient: ignored files can be untracked
 /// yet copied into an otherwise valid-looking provenance digest.
-fn require_committed_file(repo: &Path, path: &Path, bytes: &[u8]) -> Res {
+fn require_committed_file(repo: &Path, commit: &str, path: &Path, bytes: &[u8]) -> Res {
     use std::path::Component;
 
     let rel = path.strip_prefix(repo)
@@ -555,7 +555,7 @@ fn require_committed_file(repo: &Path, path: &Path, bytes: &[u8]) -> Res {
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return Err(format!("committed input is not a regular file: {}", rel.display()));
     }
-    let git_path = format!("HEAD:{}", parts.join("/"));
+    let git_path = format!("{commit}:{}", parts.join("/"));
     let output = Command::new("git").arg("-C").arg(repo)
         .arg("show").arg(&git_path).output()
         .map_err(|e| format!("unable to inspect committed {git_path}: {e}"))?;
@@ -582,11 +582,12 @@ fn plan(opts: &Opts) -> Res {
     }
     reject_git_identity_overrides()?;
     let commit = git_head(repo).ok_or("app is not in a git checkout")?;
-    let tree = capture(Command::new("git").arg("-C").arg(repo).args(["rev-parse", "HEAD^{tree}"]))?;
+    let tree = capture(Command::new("git").arg("-C").arg(repo)
+        .arg("rev-parse").arg(format!("{commit}^{{tree}}")))?;
     let guest_dir = repo.join("guest");
     let provenance_path = guest_dir.join(format!("{name}.provenance.json"));
     let provenance_bytes = read(&provenance_path)?;
-    require_committed_file(repo, &provenance_path, &provenance_bytes)?;
+    require_committed_file(repo, &commit, &provenance_path, &provenance_bytes)?;
     let provenance = String::from_utf8(provenance_bytes)
         .map_err(|_| "non-UTF8 guest provenance".to_string())?;
     // Host-side source and committed IR integrity checks. This is NOT an
@@ -596,7 +597,7 @@ fn plan(opts: &Opts) -> Res {
     atto_files(&app, &mut sources)?;
     for source in &sources {
         let bytes = read(source)?;
-        require_committed_file(repo, source, &bytes)?;
+        require_committed_file(repo, &commit, source, &bytes)?;
     }
     let observed_source = source_manifest::digest_files(&app, &sources)?;
     if observed_source != evidence.source_sha256 {
@@ -604,7 +605,7 @@ fn plan(opts: &Opts) -> Res {
     }
     let ir_path = guest_dir.join(format!("{name}.ll"));
     let ir = read(&ir_path)?;
-    require_committed_file(repo, &ir_path, &ir)?;
+    require_committed_file(repo, &commit, &ir_path, &ir)?;
     if sha256::hex(&ir) != evidence.ir_sha256 {
         return Err("committed guest IR does not match v2 provenance".into());
     }
