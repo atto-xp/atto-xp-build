@@ -530,6 +530,21 @@ fn reject_git_identity_overrides() -> Res {
     Ok(())
 }
 
+/// Reject nested checkouts: Git -C walks up to a parent .git, while our
+/// release plan deliberately interprets app paths relative to the app root.
+fn require_checkout_root(repo: &Path) -> Res {
+    let top = capture(Command::new("git").arg("-C").arg(repo)
+        .args(["rev-parse", "--show-toplevel"]))?;
+    let actual = fs::canonicalize(top.trim())
+        .map_err(|e| format!("invalid Git checkout root: {e}"))?;
+    let expected = fs::canonicalize(repo)
+        .map_err(|e| format!("invalid app checkout root: {e}"))?;
+    if actual != expected {
+        return Err("app repository root does not match Git worktree root".into());
+    }
+    Ok(())
+}
+
 /// Bind source, LLVM IR, and provenance bytes to paths in the exact HEAD
 /// tree. A clean git status is insufficient: ignored files can be untracked
 /// yet copied into an otherwise valid-looking provenance digest.
@@ -555,7 +570,24 @@ fn require_committed_file(repo: &Path, commit: &str, path: &Path, bytes: &[u8]) 
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return Err(format!("committed input is not a regular file: {}", rel.display()));
     }
-    let git_path = format!("{commit}:{}", parts.join("/"));
+    let relative = parts.join("/");
+    // A Git symlink/tree/gitlink is not a regular source blob, even if its
+    // byte contents happen to match a regular file on the working tree.
+    let entry = Command::new("git").arg("-C").arg(repo)
+        .arg("ls-tree").arg("-z").arg("--full-tree").arg(commit)
+        .arg("--").arg(&relative).output()
+        .map_err(|e| format!("unable to inspect committed mode: {e}"))?;
+    let suffix = format!("\t{relative}\0");
+    let ls_tree = String::from_utf8(entry.stdout)
+        .map_err(|_| "non-UTF8 Git tree entry".to_string())?;
+    let regular = entry.status.success() && ls_tree.starts_with("100644 blob ")
+        && ls_tree.ends_with(&suffix)
+        && ls_tree.len() == 12 + 40 + suffix.len()
+        && ls_tree.as_bytes()[12..52].iter().all(|b| b.is_ascii_hexdigit());
+    if !regular {
+        return Err(format!("input is not an ordinary committed 100644 Git blob: {relative}"));
+    }
+    let git_path = format!("{commit}:{relative}");
     let output = Command::new("git").arg("-C").arg(repo)
         .arg("show").arg(&git_path).output()
         .map_err(|e| format!("unable to inspect committed {git_path}: {e}"))?;
@@ -581,6 +613,7 @@ fn plan(opts: &Opts) -> Res {
         return Err("build plan requires a clean committed app and provenance tree".into());
     }
     reject_git_identity_overrides()?;
+    require_checkout_root(repo)?;
     let commit = git_head(repo).ok_or("app is not in a git checkout")?;
     let tree = capture(Command::new("git").arg("-C").arg(repo)
         .arg("rev-parse").arg(format!("{commit}^{{tree}}")))?;
