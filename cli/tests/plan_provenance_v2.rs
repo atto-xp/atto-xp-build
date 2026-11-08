@@ -152,6 +152,62 @@ fn git_environment_cannot_redirect_plan_identity() {
 }
 
 #[test]
+fn app_nested_under_a_different_git_root_cannot_claim_parent_tree() {
+    // git -C <nested> walks up to the parent .git directory. The old
+    // relative Git-show path could coincidentally match the parent's source
+    // and label a nested checkout as a different commit tree.
+    let (root, original, guest) = fixture();
+    let nested = root.join("nested");
+    let app = nested.join("apps/counter");
+    let nested_guest = nested.join("guest");
+    fs::create_dir_all(&app).unwrap();
+    fs::create_dir_all(&nested_guest).unwrap();
+    fs::copy(original.join("main.atto"), app.join("main.atto")).unwrap();
+    fs::copy(guest.join("counter.ll"), nested_guest.join("counter.ll")).unwrap();
+    fs::copy(guest.join("counter.provenance.json"),
+        nested_guest.join("counter.provenance.json")).unwrap();
+    commit(&root);
+
+    let status = Command::new("git").arg("-C").arg(&nested)
+        .args(["status", "--porcelain"]).output().unwrap();
+    assert!(status.status.success());
+    assert!(status.stdout.is_empty());
+    let output = plan(&app);
+    rejected(&output);
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("app repository root does not match Git worktree root"),
+        "nested Git checkout falsely accepted: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn executable_git_source_mode_is_not_admitted_as_canonical_regular_blob() {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, app, _) = fixture();
+    let source = app.join("main.atto");
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+    commit(&root);
+    let status = Command::new("git").arg("-C").arg(&root)
+        .args(["status", "--porcelain"]).output().unwrap();
+    assert!(status.status.success());
+    assert!(status.stdout.is_empty(), "test requires clean executable-file index");
+
+    let output = plan(&app);
+    rejected(&output);
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("input is not an ordinary committed 100644 Git blob"),
+        "unexpected Git mode admission: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn ignored_untracked_inputs_cannot_claim_the_committed_git_tree() {
     // Git status --porcelain is empty for ignored untracked files. The exact
     // committed Git blob must exist for every input to an evidence claim.
