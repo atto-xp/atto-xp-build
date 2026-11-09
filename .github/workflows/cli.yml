@@ -19,6 +19,18 @@ jobs:
         env:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - name: Set up Node.js for source-closure negatives
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # pinned v4
+        with:
+          node-version: '22'
+      - name: Execute local source-closure E2E and negative cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .build
+          node --test tests/input_closure.test.mjs | tee .build/input-closure.tap
+          grep -Fx '# pass 15' .build/input-closure.tap
+          echo 'ATTOXP_INPUT_CLOSURE_LOCAL_ONLY_NOT_CERTIFIED'
       - name: Unit tests
         run: cargo test --manifest-path cli/Cargo.toml
       - name: Release build without warnings
