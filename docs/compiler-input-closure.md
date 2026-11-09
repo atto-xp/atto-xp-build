@@ -23,6 +23,6 @@ It rejects missing imports, unsupported import syntax, duplicate aliases and log
 
 node --test tests/input_closure.test.mjs
 
-The CI job runs 15 native Node tests, including CLI subprocess success/failure, transitive vendor mutation, generated strings mutation, same-content import rename, cycles, duplicate module identity, missing/escaped paths, symlinked components, comments/quoted text and target compiler options. Zero-step hosted jobs are NOT_EXECUTED, never passing evidence. See atto-xp/.github#4.
+The CI job runs 20 native Node tests, including CLI subprocess success/failure, transitive vendor mutation, generated strings mutation, same-content import rename, cycles, duplicate module identity, missing/escaped paths, symlinked components, comments/quoted text, target compiler options, deterministic input ordering, invalid UTF-8, token flood rejection, and an executed import-walk mutation witness. Zero-step hosted jobs are NOT_EXECUTED, never passing evidence. See atto-xp/.github#4.
 
 Security promotion also requires independent review, actual branch rules, and exact-head evidence. No private compiler source should be copied across organizations to bypass runner or access controls.
