@@ -29,7 +29,7 @@ jobs:
           set -euo pipefail
           mkdir -p .build
           node --test tests/input_closure.test.mjs | tee .build/input-closure.tap
-          grep -Fx '# pass 15' .build/input-closure.tap
+          grep -Fx '# pass 20' .build/input-closure.tap
           echo 'ATTOXP_INPUT_CLOSURE_LOCAL_ONLY_NOT_CERTIFIED'
       - name: Unit tests
         run: cargo test --manifest-path cli/Cargo.toml
