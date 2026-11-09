@@ -278,6 +278,9 @@ fn compile(opts: &Opts) -> Res {
 
     let strings_src = app.join("strings.axp");
     if strings_src.exists() {
+        // Prevent a generated-string symlink from writing outside the app
+        // before the transitive compiler-input closure runs.
+        input_closure::admit_generator(&app)?;
         gen_strings(&strings_src, &app.join("strings.atto"))?;
     }
     // Bind the exact recursive .atto source graph before any compilation.
