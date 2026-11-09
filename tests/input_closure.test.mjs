@@ -131,3 +131,47 @@ test('CLI returns nonzero on tampered input and never produces certified PASS',t
   assert.match(result.stderr,/ATTOXP_INPUT_CLOSURE_DENIED/);
   assert.equal(result.stdout,'');
 });
+
+test('mutation witness: removing recursive import traversal makes vendor mutation invisible',async t=>{
+  const {pathToFileURL}=await import('node:url');
+  const f=fixture(t);
+  const original=readFileSync(new URL('../lib/input_closure.mjs',import.meta.url),'utf8');
+  assert.ok(original.includes('visit(next);'));
+  const mutant=original.replace('visit(next);','/* deliberately broken recursive dependency walk */');
+  const isolated=join(f.root,'mutant.mjs');
+  writeFileSync(isolated,mutant);
+  const broken=await import(pathToFileURL(isolated).href);
+  const before=broken.inspectInputClosure({root:f.root,entry:ENTRY}).closureSha256;
+  f.write('vendor/attoxp/helper.atto','define module helper as\nfnc edited(): int { return 999; }\nend\n');
+  const after=broken.inspectInputClosure({root:f.root,entry:ENTRY}).closureSha256;
+  // This is the test-only vulnerable implementation. It must NOT notice
+  // the changed imported vendor input, so the real requirement kills it.
+  assert.equal(before,after);
+  assert.throws(()=>assert.notEqual(before,after));
+});
+test('closure digest is independent of absolute checkout location',t=>{
+  const first=fixture(t), second=fixture(t);
+  assert.notEqual(first.root,second.root);
+  assert.equal(first.scan().closureSha256,second.scan().closureSha256);
+});
+test('a new unimported .atto app source is conservatively bound',t=>{
+  const f=fixture(t), before=f.scan().closureSha256;
+  f.write('apps/counter/extra.atto','define module extra as\nend\n');
+  assert.notEqual(f.scan().closureSha256,before);
+});
+test('invalid UTF-8 and lexical token floods are rejected',t=>{
+  const f=fixture(t);
+  f.write('vendor/attoxp/helper.atto',Buffer.from([0xff,0xfe]));
+  assert.throws(()=>f.scan(),/UTF-8/);
+  f.write('vendor/attoxp/helper.atto','.'.repeat(100500));
+  assert.throws(()=>f.scan(),/lexer token budget exceeded/);
+});
+test('CLI rejects an omitted transitive vendor input with an explicit fail-closed marker',t=>{
+  const f=fixture(t);
+  rmSync(join(f.root,'vendor/attoxp/helper.atto'));
+  const result=spawnSync(process.execPath,[new URL('../bin/verify-input-closure.mjs',import.meta.url).pathname,
+    '--root',f.root,'--entry',ENTRY],{encoding:'utf8'});
+  assert.notEqual(result.status,0);
+  assert.equal(result.stdout,'');
+  assert.match(result.stderr,/ATTOXP_INPUT_CLOSURE_DENIED/);
+});
