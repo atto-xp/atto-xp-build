@@ -30,7 +30,7 @@ jobs:
           set -euo pipefail
           mkdir -p .build
           node --test tests/*.test.mjs | tee .build/input-closure.tap
-          grep -Fx '# pass 33' .build/input-closure.tap
+          grep -Fx '# pass 36' .build/input-closure.tap
           grep -Fx '# fail 0' .build/input-closure.tap
           echo 'ATTOXP_INPUT_CLOSURE_LOCAL_ONLY_NOT_CERTIFIED'
       - name: Kill compiler-option Proxy and Symbol guard mutants (host only)
