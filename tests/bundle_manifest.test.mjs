@@ -38,6 +38,14 @@ test('untrusted code sources, versions and artifact claims fail closed',()=>{
     assert.equal(examinePlan(plan).classification,'INVALID');
   }
 });
+test('canonical plan admission rejects ambiguous bytes before shape checking',()=>{
+  const raw=JSON.stringify(valid());
+  assert.equal(assessCanonicalPlan(raw).classification,'PLAN_SHAPE_VALID_UNAUTHENTICATED');
+  assert.equal(assessCanonicalPlan(raw+'\\n').classification,'INVALID');
+  assert.equal(assessCanonicalPlan(raw.replace('"major":1','"major":1,"major":1')).classification,'INVALID');
+  assert.equal(assessCanonicalPlan(JSON.stringify({...valid(),target:'desktop'})).classification,'INVALID');
+  assert.equal(assessCanonicalPlan('{"__proto__":1}').classification,'INVALID');
+});
 test('accessors or inherited grant fields are not trusted',()=>{
   const plan=valid(); let invoked=0;
   Object.defineProperty(plan,'target',{enumerable:true,get(){invoked++;return 'ios-arm64';}});
