@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {parseManifest,examinePlan} from '../lib/bundle_manifest.mjs';
+import {parseManifest,examinePlan,assessCanonicalPlan} from '../lib/bundle_manifest.mjs';
 const forty='a'.repeat(40),sixtyfour='b'.repeat(64);
 const valid=()=>({
   schema:'attolang.atto-xp.build-plan/1',target:'ios-arm64',abi:{major:1,minor:0},
