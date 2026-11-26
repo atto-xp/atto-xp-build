@@ -9,7 +9,11 @@ permissions:
 jobs:
   cli:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: ['1.99.1', '1.100.0']
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2, fixed upstream commit
         with:
@@ -19,7 +23,19 @@ jobs:
         env:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-      - name: Unit tests
-        run: cargo test --manifest-path cli/Cargo.toml
-      - name: Release build without warnings
-        run: RUSTFLAGS="-D warnings" cargo build --release --manifest-path cli/Cargo.toml
+      - name: Install exact Rust toolchain
+        env:
+          RUST_VERSION: ${{ matrix.rust }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup run "$RUST_VERSION" rustc --version --verbose
+          rustup run "$RUST_VERSION" cargo --version
+      - name: Unit and integration tests (locked)
+        env:
+          RUST_VERSION: ${{ matrix.rust }}
+        run: rustup run "$RUST_VERSION" cargo test --locked --all-targets --manifest-path cli/Cargo.toml
+      - name: Release build without warnings (locked)
+        env:
+          RUST_VERSION: ${{ matrix.rust }}
+          RUSTFLAGS: "-D warnings"
+        run: rustup run "$RUST_VERSION" cargo build --locked --release --manifest-path cli/Cargo.toml
