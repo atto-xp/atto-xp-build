@@ -175,3 +175,14 @@ test('CLI rejects an omitted transitive vendor input with an explicit fail-close
   assert.equal(result.stdout,'');
   assert.match(result.stderr,/ATTOXP_INPUT_CLOSURE_DENIED/);
 });
+
+test('inventory edges use locale-independent code-unit ordering',t=>{
+  const f=fixture(t);
+  f.write(ENTRY,'import module z from "./strings";\nimport module a from "../../vendor/attoxp/ui";\n');
+  f.write('apps/counter/Z.atto','import module one from "./strings";\n');
+  f.write('apps/counter/a.atto','import module one from "./strings";\n');
+  const report=f.scan();
+  const keys=report.imports.map(x=>x.from+'\\0'+x.alias+'\\0'+x.to);
+  assert.deepEqual(keys,[...keys].sort());
+  assert.equal(report.imports[0].from,'apps/counter/Z.atto');
+});
