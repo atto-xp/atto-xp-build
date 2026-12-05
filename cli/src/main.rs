@@ -3,6 +3,7 @@ mod sha256;
 mod strings;
 mod vendor_policy;
 mod source_manifest;
+mod secure_reads;
 
 use std::collections::HashSet;
 
@@ -233,7 +234,8 @@ fn vendor(opts: &Opts) -> Res {
     let root = repo.join("vendor/attoxp");
     match mode {
         "check" => {
-            let sums = read_text(&root.join("SHA256SUMS"))?;
+            let sums = String::from_utf8(secure_reads::read_beneath(&root, "SHA256SUMS")?)
+                .map_err(|e| e.to_string())?;
             let mut count = 0;
             let mut seen = HashSet::new();
             for line in sums.lines() {
@@ -256,7 +258,7 @@ fn vendor(opts: &Opts) -> Res {
                 if !canonical_file.is_file() {
                     return Err(format!("vendored entry is not a regular file: {rel}"));
                 }
-                if sha256::hex(&read(&canonical_file)?) != want {
+                if sha256::hex(&secure_reads::read_beneath(&root, rel)?) != want {
                     return Err(format!("vendored file modified: {rel}"));
                 }
                 count += 1;
@@ -267,7 +269,8 @@ fn vendor(opts: &Opts) -> Res {
         }
         "sync" => {
             let workspace = workspace(opts, &repo)?;
-            let manifest = read_text(&root.join("vendor.txt"))?;
+            let manifest = String::from_utf8(secure_reads::read_beneath(&root, "vendor.txt")?)
+                .map_err(|e| e.to_string())?;
             let mut sums = String::new();
             let mut seen_paths = HashSet::new();
             let mut locks: Vec<String> = Vec::new();
@@ -296,7 +299,7 @@ fn vendor(opts: &Opts) -> Res {
                 }
                 vendor_policy::reject_symlink_components(&source_dir, path)?;
                 if !source_file.is_file() { return Err(format!("vendor source not a regular file: {path}")); }
-                let data = read(&source_file)?;
+                let data = secure_reads::read_beneath(&source_dir, path)?;
                 let rel = format!("{source}/{path}");
                 let destination = root.join(&rel);
                 let parent = destination.parent().ok_or("vendor destination has no parent")?;

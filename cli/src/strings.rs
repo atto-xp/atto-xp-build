@@ -51,6 +51,14 @@ fn valid_name(name: &str) -> bool {
     matches!(chars.next(), Some('a'..='z'))
         && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_'))
         && !matches!(name, "len" | "byte")
+        // The generated helpers occupy these namespaces. Reserve them even
+        // when a particular catalog is too small to emit a colliding helper.
+        && !["len_", "byte_", "text_"].iter().any(|prefix| {
+            name.strip_prefix(*prefix)
+                .is_some_and(|suffix| suffix.split('_').all(|part| {
+                    !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+                }))
+        })
 }
 
 fn unquote(value: &str) -> Result<String, String> {
@@ -71,7 +79,15 @@ fn unquote(value: &str) -> Result<String, String> {
                     if chars.next() != Some('{') {
                         return Err("expected \\u{HEX}".into());
                     }
-                    let hex: String = chars.by_ref().take_while(|c| *c != '}').collect();
+                    let mut hex = String::new();
+                    loop {
+                        match chars.next() {
+                            Some('}') => break,
+                            Some(c) if c.is_ascii_hexdigit() && hex.len() < 6 => hex.push(c),
+                            Some(_) => return Err("bad \\u escape".into()),
+                            None => return Err("unterminated \\u escape".into()),
+                        }
+                    }
                     let code = u32::from_str_radix(&hex, 16).map_err(|_| "bad \\u escape")?;
                     out.push(char::from_u32(code).ok_or("\\u escape is not a scalar value")?);
                 }
@@ -163,6 +179,32 @@ mod tests {
         }
         let long = format!("a = \"{}\"", "x".repeat(MAX_ENTRY_BYTES + 1));
         assert!(parse(&long).is_err());
+    }
+
+    #[test]
+    fn rejects_unterminated_and_non_scalar_escapes() {
+        for bad in [
+            r#"a = "\u{41""#,
+            r#"a = "\u{}""#,
+            r#"a = "\u{+41}""#,
+            r#"a = "\u{0000041}""#,
+            r#"a = "\u{110000}""#,
+            r#"a = "\u{DFFF}""#,
+        ] {
+            assert!(parse(bad).is_err(), "accepted: {bad}");
+        }
+        assert_eq!(parse(r#"a = "\u{10FFFF}""#).unwrap()[0].bytes, "\u{10FFFF}".as_bytes());
+        assert_eq!(parse(r#"a = "\u{41}B""#).unwrap()[0].bytes, b"AB");
+    }
+
+    #[test]
+    fn reserves_generated_function_names() {
+        for name in ["len", "byte", "len_1", "byte_1", "text_1", "text_1_2"] {
+            assert!(parse(&format!("{name} = \"label\"")).is_err(), "accepted: {name}");
+        }
+        for name in ["text_label", "length", "byte_count", "len_items"] {
+            assert!(parse(&format!("{name} = \"label\"")).is_ok(), "rejected: {name}");
+        }
     }
 
     #[test]
