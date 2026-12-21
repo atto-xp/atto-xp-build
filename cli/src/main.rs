@@ -27,20 +27,20 @@ const GUEST_EXPORTS: [&str; 10] = [
 const USAGE: &str = "axp: AttoXP command line
 
   axp doctor                               report toolchains available per target
-  axp new <dir>                            scaffold an app
+  axp new [dir]                            scaffold an app (default: starter)
   axp gen-strings <strings.axp> <out.atto> generate an app's string module
-  axp compile <app-dir> --out <dir> [--compiler <oreslang-llvmc>]
+  axp compile [app-dir] [--out <dir>] [--compiler <oreslang-llvmc>]
                                            compile .atto to portable guest IR
   axp vendor sync|check [--repo <dir>] [--workspace <dir>]
                                            refresh or verify vendored sources
   axp build --target <t> --app <dir> [--workspace <dir>]
   axp run   --target <t> --app <dir> [--workspace <dir>]
-  axp smoke --target <t> --app <dir> [--workspace <dir>]
+  axp test  [--target <t>] [--app <dir>]    run native smoke tests\n  axp smoke --target <t> --app <dir> [--workspace <dir>]
                                            build and drive the real widgets
   axp plan  --target <t> --app <dir>       print a build plan for atto-xp-build's checker
   axp package --target <t> --app <dir>     ad-hoc signed .app (macos only)
 
-Targets: macos linux windows ios-sim android
+From a scaffold root or app, build/run/test/plan default to that app and host.\nDesktop plan is a local preview only. Mobile plans require committed sources and guest provenance.\nTargets: macos linux windows ios-sim android
 Environment: ATTOXP_COMPILER (oreslang-llvmc), ATTOXP_WORKSPACE (dir of repo checkouts)
 ";
 
@@ -421,7 +421,15 @@ fn doctor() {
     let line = |label: &str, ok: bool, need: &str| {
         println!("{} {label:<9} {need}", if ok { "ok " } else { "-- " });
     };
-    let compiler = std::env::var("ATTOXP_COMPILER").is_ok();
+    let compiler = std::env::var_os("ATTOXP_COMPILER").is_some_and(|p| {
+        let Ok(meta) = fs::metadata(p) else { return false };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 { return false; }
+        }
+        meta.is_file()
+    });
     line("compiler", compiler, "ATTOXP_COMPILER=path/to/oreslang-llvmc");
     line("clang", have("clang"), "clang");
     let mac = cfg!(target_os = "macos");
@@ -478,8 +486,7 @@ pub fnc axp_guest_node_text_byte(int state, int node, int pos): int {
 
 const NEW_STRINGS: &str = "press_me = \"Press me\"\n";
 
-/// A real script from the start. The trace is 0 until the first `axp smoke` run
-/// fails and prints the measured value to pin.
+/// Revision 1 creates column, label and button. Revision 2 updates the label to 1.
 const NEW_SMOKE: &str = r#"#include "attoxp_smoke.h"
 
 /* Ids are node index + 1: 2 is the label, 3 is the button. */
@@ -490,7 +497,7 @@ static const axp_smoke_step STEPS[] = {
     {AXP_SMOKE_END, 0, 0},
 };
 
-static const axp_smoke_script SCRIPT = {"__APP__", STEPS, 2, 0x0ull};
+static const axp_smoke_script SCRIPT = {"__APP__", STEPS, 2, 0xebf1d6004e0b2a74ull};
 
 const axp_smoke_script *axp_smoke_linked(void) { return &SCRIPT; }
 "#;
@@ -499,12 +506,15 @@ const axp_smoke_script *axp_smoke_linked(void) { return &SCRIPT; }
 fn new_app(opts: &Opts) -> Res {
     opts.only(&["workspace"])?;
     let dir = PathBuf::from(opts.positional.first().ok_or("usage: axp new <dir>")?);
-    if dir.exists() {
+    if dir.symlink_metadata().is_ok() {
         return Err(format!("{} already exists", dir.display()));
     }
     let workspace = workspace(opts, Path::new("."))?;
     let ui = read(&workspace.join("atto-xp-ui/src/ui.atto"))?;
     let name = dir.file_name().ok_or("<dir> has no name")?.to_string_lossy().into_owned();
+    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return Err("use letters, digits, underscore or hyphen for the app name".into());
+    }
     let app = dir.join("apps").join(&name);
     write(&dir.join("vendor/attoxp/atto-xp-ui/src/ui.atto"), &ui)?;
     write(&app.join("main.atto"), NEW_MAIN.as_bytes())?;
@@ -518,9 +528,16 @@ fn new_app(opts: &Opts) -> Res {
 fn plan(opts: &Opts) -> Res {
     opts.only(&["target", "app"])?;
     let target = match opts.need("target")? {
+        t @ ("linux" | "macos" | "windows") => {
+            let app = fs::canonicalize(opts.need("app")?).map_err(|e| format!("--app: {e}"))?;
+            if !app.join("main.atto").is_file() { return Err("missing main.atto".into()); }
+            let name = app.file_name().ok_or("app dir has no name")?.to_string_lossy();
+            println!("{{\"schema\":\"attolang.atto-xp.local-preview/1\",\"target\":\"{t}\",\"app\":\"{}\",\"entry\":\"main.atto\",\"output\":\".axp/{t}\"}}", json_escape(&name));
+            return Ok(());
+        }
         "ios-sim" => "ios-arm64",
         "android" => "android-arm64",
-        other => return Err(format!("the plan schema covers ios-sim and android, not {other}")),
+        other => return Err(format!("unknown target {other}")),
     };
     let app = fs::canonicalize(opts.need("app")?).map_err(|e| format!("--app: {e}"))?;
     let name = app.file_name().ok_or("app dir has no name")?.to_string_lossy().into_owned();
@@ -560,11 +577,59 @@ fn package(opts: &Opts) -> Res {
     Ok(())
 }
 
+fn current_app() -> Res<String> {
+    let dir = std::env::current_dir().map_err(|e| e.to_string())?;
+    if dir.join("main.atto").is_file() { return Ok(".".into()); }
+    if let Some(name) = dir.file_name() {
+        let app = dir.join("apps").join(name);
+        if app.join("main.atto").is_file() {
+            return app.into_os_string().into_string().map_err(|_| "app path requires UTF-8".into());
+        }
+    }
+    Err("run in an app or scaffold root, or specify the app directory".into())
+}
+
+fn defaults(command: &str, opts: &mut Opts) -> Res {
+    match command {
+        "doctor" | "new" | "compile" | "plan" | "build" | "run" | "test" | "smoke" => (),
+        _ => return Ok(()),
+    }
+    let max = usize::from(matches!(command, "new" | "compile"));
+    if opts.positional.len() > max { return Err(format!("unexpected argument for axp {command}")); }
+    let mut seen = HashSet::new();
+    for (key, value) in &opts.flags {
+        if !seen.insert(key) || value.is_empty() || value.starts_with("--") {
+            return Err(format!("duplicate or missing value for --{key}"));
+        }
+    }
+    match command {
+        "doctor" => opts.only(&[])?,
+        "new" => {
+            if opts.positional.is_empty() { opts.positional.push("starter".into()); }
+        }
+        "compile" => {
+            if opts.positional.is_empty() { opts.positional.push(current_app()?); }
+            if opts.flag("out").is_none() {
+                let out = Path::new(&opts.positional[0]).join(".axp");
+                opts.flags.push(("out".into(), out.to_string_lossy().into_owned()));
+            }
+        }
+        _ => {
+            if opts.flag("app").is_none() { opts.flags.push(("app".into(), current_app()?)); }
+            if opts.flag("target").is_none() {
+                opts.flags.push(("target".into(), std::env::consts::OS.into()));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn real_main(args: &[String]) -> Res {
     let command = args.first().map(String::as_str).unwrap_or("help");
-    let opts = Opts::parse(args.get(1..).unwrap_or(&[]))?;
+    let mut opts = Opts::parse(args.get(1..).unwrap_or(&[]))?;
+    defaults(command, &mut opts)?;
     match command {
-        "help" | "-h" => {
+        "help" | "-h" | "--help" => {
             print!("{USAGE}");
             Ok(())
         }
@@ -583,7 +648,7 @@ fn real_main(args: &[String]) -> Res {
         "vendor" => vendor(&opts),
         "build" => drive(&opts, Action::Build),
         "run" => drive(&opts, Action::Run),
-        "smoke" => drive(&opts, Action::Smoke),
+        "test" | "smoke" => drive(&opts, Action::Smoke),
         "plan" => plan(&opts),
         "package" => package(&opts),
         other => Err(format!("unknown command `{other}`\n\n{USAGE}")),
