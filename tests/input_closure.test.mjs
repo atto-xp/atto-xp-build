@@ -186,3 +186,58 @@ test('inventory edges use locale-independent code-unit ordering',t=>{
   assert.deepEqual(keys,[...keys].sort());
   assert.equal(report.imports[0].from,'apps/counter/Z.atto');
 });
+
+test('compiler options reject proxies, accessors, symbols and proxied root arrays',t=>{
+ const f=fixture(t);
+ let traps=0;
+ const trap={get(){traps++;throw Error('get trap');},
+   getPrototypeOf(){traps++;throw Error('prototype trap');},
+   ownKeys(){traps++;throw Error('ownKeys trap');},
+   getOwnPropertyDescriptor(){traps++;throw Error('descriptor trap');}};
+ const opts={backend:'llvm',target:'host',treeShakeRoots:['axp_guest_init']};
+ assert.throws(()=>inspectInputClosure({root:f.root,entry:ENTRY,
+   compilerOptions:new Proxy(opts,trap)}),/noncanonical compiler options/);
+ assert.throws(()=>inspectInputClosure({root:f.root,entry:ENTRY,
+   compilerOptions:{...opts,treeShakeRoots:new Proxy(['axp_guest_init'],trap)}}),
+   /noncanonical compiler options/);
+ assert.equal(traps,0);
+ let called=0;
+ const accessor={...opts};
+ Object.defineProperty(accessor,'backend',{enumerable:true,get(){called++;return 'llvm';}});
+ assert.throws(()=>inspectInputClosure({root:f.root,entry:ENTRY,
+   compilerOptions:accessor}),/noncanonical compiler options/);
+ const rootGetter=[...opts.treeShakeRoots];
+ Object.defineProperty(rootGetter,0,{enumerable:true,configurable:true,
+   get(){called++;return 'axp_guest_init';}});
+ assert.throws(()=>inspectInputClosure({root:f.root,entry:ENTRY,
+   compilerOptions:{...opts,treeShakeRoots:rootGetter}}),/noncanonical compiler options/);
+ assert.equal(called,0);
+ assert.throws(()=>inspectInputClosure({root:f.root,entry:ENTRY,
+   compilerOptions:{...opts,[Symbol('hidden')]:true}}),/noncanonical compiler options/);
+ assert.ok(inspectInputClosure({root:f.root,entry:ENTRY,compilerOptions:opts}).closureSha256);
+});
+
+test('closure request rejects proxies, accessors and hidden or extra envelope fields',t=>{
+ const f=fixture(t);
+ let traps=0;
+ const trap={get(){traps++;throw Error('get trap');},
+   getPrototypeOf(){traps++;throw Error('prototype trap');},
+   ownKeys(){traps++;throw Error('ownKeys trap');},
+   getOwnPropertyDescriptor(){traps++;throw Error('descriptor trap');}};
+ assert.throws(()=>inspectInputClosure(new Proxy({root:f.root,entry:ENTRY},trap)),
+   /noncanonical closure request/);
+ assert.equal(traps,0);
+ let called=0;
+ const accessor={root:f.root,entry:ENTRY};
+ Object.defineProperty(accessor,'entry',{enumerable:true,get(){called++;return ENTRY;}});
+ assert.throws(()=>inspectInputClosure(accessor),/noncanonical closure request/);
+ assert.equal(called,0);
+ assert.throws(()=>inspectInputClosure({root:f.root,entry:ENTRY,extra:true}),
+   /noncanonical closure request/);
+ assert.throws(()=>inspectInputClosure({root:f.root,entry:ENTRY,
+   [Symbol('hidden')]:true}),/noncanonical closure request/);
+ const hidden={root:f.root,entry:ENTRY};
+ Object.defineProperty(hidden,'root',{value:f.root,enumerable:false});
+ assert.throws(()=>inspectInputClosure(hidden),/noncanonical closure request/);
+ assert.ok(inspectInputClosure({root:f.root,entry:ENTRY}).closureSha256);
+});

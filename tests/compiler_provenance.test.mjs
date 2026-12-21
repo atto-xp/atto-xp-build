@@ -169,3 +169,30 @@ test('untrusted policy shape, key type and malformed binary are rejected',()=>{
   });
   assert.equal(noBytes.classification,'INVALID');
 });
+
+test('provenance verifier rejects proxies, subclasses and hidden keys without traps',()=>{
+ const e=fixture();
+ let traps=0;
+ const trap={get(){traps++;throw Error('get trap');},
+   getPrototypeOf(){traps++;throw Error('prototype trap');},
+   ownKeys(){traps++;throw Error('ownKeys trap');},
+   getOwnPropertyDescriptor(){traps++;throw Error('descriptor trap');}};
+ const options={envelopeJson:JSON.stringify(e),compilerBinary:binary,
+   publicKeyPem:pem,expected:policy};
+ assert.equal(verifyCompilerSourceBinaryBinding(new Proxy(options,trap)).classification,'INVALID');
+ assert.equal(traps,0);
+ class Bytes extends Uint8Array {}
+ assert.equal(verifyCompilerSourceBinaryBinding({...options,
+   compilerBinary:new Bytes(binary)}).classification,'INVALID');
+ let called=0;const shadow=Buffer.from(binary);
+ Object.defineProperty(shadow,'byteLength',{enumerable:false,configurable:true,
+   get(){called++;return binary.length;}});
+ assert.equal(verifyCompilerSourceBinaryBinding({...options,
+   compilerBinary:shadow}).classification,'INVALID');
+ assert.equal(called,0);
+ const hidden={...policy,[Symbol('hidden')]:true};
+ assert.equal(verifyCompilerSourceBinaryBinding({...options,expected:hidden}).classification,'INVALID');
+ assert.equal(verifyCompilerSourceBinaryBinding({...options,
+   expected:new Proxy(policy,trap)}).classification,'INVALID');
+ assert.equal(traps,0);
+});

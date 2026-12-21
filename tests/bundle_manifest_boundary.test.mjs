@@ -56,3 +56,9 @@ test('valid plain and parsed canonical input remains shape-valid and non-promoti
   assert.equal(examinePlan(parseManifest(JSON.stringify(p))).classification,
     'PLAN_SHAPE_VALID_UNAUTHENTICATED');
 });
+
+test('hidden plan fields are rejected',()=>{
+  const plan=valid();
+  Object.defineProperty(plan,'target',{value:'ios-arm64',enumerable:false});
+  assert.equal(examinePlan(plan).classification,'INVALID');
+});
