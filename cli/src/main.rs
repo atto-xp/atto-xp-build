@@ -204,7 +204,10 @@ fn check_guest_ir(ir: &str) -> Res {
                         .ok_or_else(|| format!("unapproved guest ABI export: {name}"))?;
                     let (args, suffix) = tail.split_once(')').ok_or_else(||
                         format!("unclosed guest export signature: {name}"))?;
-                    if !suffix.trim_end().ends_with('{') {
+                    // A definition body may open on the same line and close
+                    // later on that line (single-line IR), so require a '{'
+                    // anywhere in the suffix, not at the end of the line.
+                    if !suffix.contains('{') {
                         return Err(format!("guest export is missing a definition body: {name}"));
                     }
                     let args: Vec<&str> = if args.trim().is_empty() {
@@ -734,6 +737,15 @@ mod tests {
     #[test]
     fn accepts_complete_freestanding_ir() {
         assert!(check_guest_ir(&good_ir()).is_ok());
+    }
+
+    #[test]
+    fn accepts_single_line_definitions() {
+        let single_line = GUEST_EXPORTS.iter().zip(GUEST_EXPORT_ARITIES).map(|(name, arity)| {
+            let args = (0..arity).map(|i| format!("i64 %a{i}")).collect::<Vec<_>>().join(", ");
+            format!("define i64 @{name}({args}) {{ ret i64 0 }}\n")
+        }).collect::<String>();
+        assert!(check_guest_ir(&single_line).is_ok());
     }
 
     #[test]
