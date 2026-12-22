@@ -22,3 +22,19 @@ test('caller cannot trick hash verification by modifying expected length',()=>{
  assert.equal(verifyArtifactBytes(sample,digest.slice(0,63)).classification,'INVALID');
  assert.equal(verifyArtifactBytes(sample,digest+'00').classification,'INVALID');
 });
+
+test('artifact digest rejects proxies, accessors and subclasses without traps',()=>{
+ let traps=0;
+ const proxy=new Proxy(sample,{get(){traps++;throw Error('get trap');},
+   getPrototypeOf(){traps++;throw Error('prototype trap');},
+   ownKeys(){traps++;throw Error('ownKeys trap');}});
+ assert.equal(verifyArtifactBytes(proxy,digest).classification,'INVALID');
+ class Bytes extends Uint8Array {}
+ assert.equal(verifyArtifactBytes(new Bytes(sample),digest).classification,'INVALID');
+ let called=0;const shadow=Buffer.from(sample);
+ Object.defineProperty(shadow,'byteLength',{enumerable:false,configurable:true,
+   get(){called++;return 1;}});
+ assert.equal(verifyArtifactBytes(shadow,digest).classification,'INVALID');
+ assert.equal(called,0);
+ assert.equal(traps,0);
+});
