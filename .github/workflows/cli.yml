@@ -34,7 +34,7 @@ jobs:
           set -euo pipefail
           mkdir -p .build
           node --test tests/input_closure.test.mjs | tee .build/input-closure.tap
-          grep -Fx '# pass 21' .build/input-closure.tap
+          grep -Fx '# pass 23' .build/input-closure.tap
           echo 'ATTOXP_INPUT_CLOSURE_LOCAL_ONLY_NOT_CERTIFIED'
       - name: Install exact Rust toolchain
         env:
