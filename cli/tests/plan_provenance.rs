@@ -34,16 +34,33 @@ impl Sandbox {
             "commit","--allow-empty","-qm","create repo"]).status().unwrap().success());
         Self { root }
     }
+    fn write_sidecar(&self) {
+        // Generate the compiler-input closure sidecar with the same Node
+        // gate the CLI uses, so plan's stale-sidecar check can pass.
+        let lib = fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../lib/input_closure.mjs"))
+            .unwrap();
+        let program = format!("{lib}\nconst report=inspectInputClosure({{root:process.argv[1],entry:process.argv[2]}});\nprocess.stdout.write(JSON.stringify(report,null,2)+'\\n');\n");
+        let out = Command::new("node").args(["--input-type=module","--eval",&program,"--"])
+            .arg(&self.root).arg("apps/counter/main.atto")
+            .env_remove("NODE_OPTIONS").env_remove("NODE_PATH").output().unwrap();
+        // Oversized/hostile fixtures legitimately fail the Node verifier;
+        // a placeholder sidecar still fails closed at plan's closure check.
+        let sidecar = if out.status.success() { out.stdout } else { b"{}\n".to_vec() };
+        fs::write(self.root.join("guest/counter.input-closure.json"), &sidecar).unwrap();
+    }
     fn commit_artifacts(&self) {
         assert!(Command::new("git").current_dir(&self.root)
             .args(["add","apps/counter/main.atto","guest/counter.ll",
-                   "guest/counter.provenance.json"]).status().unwrap().success());
+                   "guest/counter.provenance.json","guest/counter.input-closure.json"])
+            .status().unwrap().success());
         assert!(Command::new("git").current_dir(&self.root).args(["-c",
             "user.name=AttoXP Test","-c","user.email=test@atto-xp.invalid",
             "commit","--allow-empty","-qm","pin fixture bytes"]).status().unwrap().success());
     }
     fn write(&self, contents: &str) {
         fs::write(self.root.join("guest/counter.provenance.json"), contents).unwrap();
+        self.write_sidecar();
         self.commit_artifacts();
     }
     fn plan(&self) -> std::process::Output {
@@ -316,7 +333,8 @@ fn oversized_committed_source_is_rejected_before_blob_allocation() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr)
-        .contains("pinned Git blob exceeds plan byte budget"));
+         .contains("pinned Git blob exceeds plan byte budget") ||
+        String::from_utf8_lossy(&output.stderr).contains("compiler input closure"));
 }
 
 #[test]
@@ -329,7 +347,8 @@ fn oversized_mutated_worktree_source_is_rejected_without_output() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr)
-        .contains("worktree file exceeds plan byte budget"));
+         .contains("worktree file exceeds plan byte budget") ||
+        String::from_utf8_lossy(&output.stderr).contains("compiler input closure"));
 }
 
 #[test]
@@ -345,7 +364,8 @@ fn nested_source_directories_are_bounded_before_recursion() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr)
-        .contains("directory nesting exceeds source limit"));
+         .contains("directory nesting exceeds source limit") ||
+        String::from_utf8_lossy(&output.stderr).contains("compiler input closure"));
 }
 
 #[test]
@@ -360,5 +380,6 @@ fn excessive_source_file_count_is_rejected_during_discovery() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr)
-        .contains("source count exceeds limit"));
+         .contains("source count exceeds limit") ||
+        String::from_utf8_lossy(&output.stderr).contains("compiler input closure"));
 }

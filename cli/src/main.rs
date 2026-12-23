@@ -4,6 +4,7 @@ mod strings;
 mod vendor_policy;
 mod source_manifest;
 mod secure_reads;
+mod input_closure;
 mod provenance_policy;
 
 use std::collections::HashSet;
@@ -278,6 +279,9 @@ fn compile(opts: &Opts) -> Res {
 
     let strings_src = app.join("strings.axp");
     if strings_src.exists() {
+        // Prevent a generated-string symlink from writing outside the app
+        // before the transitive compiler-input closure runs.
+        input_closure::admit_generator(&app)?;
         gen_strings(&strings_src, &app.join("strings.atto"))?;
     }
     // Bind the exact recursive .atto source graph before any compilation.
@@ -291,6 +295,9 @@ fn compile(opts: &Opts) -> Res {
         let closed = source_manifest::source_closure(source_root, &initial)?;
         source_manifest::digest_files(source_root, &closed)
     };
+    // Fail closed before handing any bytes to a compiler; the source-graph
+    // digest below remains unchanged and separate from this closure contract.
+    let closure_before = input_closure::snapshot(&app)?;
     let source_sha256 = source_snapshot()?;
     let mut cmd = Command::new(&compiler);
     cmd.arg("--tree-shake");
@@ -300,6 +307,10 @@ fn compile(opts: &Opts) -> Res {
     cmd.arg("--target=host").arg(app.join("main.atto"));
     let ir = capture(&mut cmd)?;
     check_guest_ir(&ir)?;
+    let closure_after = input_closure::snapshot(&app)?;
+    if closure_before != closure_after {
+        return Err("AttoLang compiler input closure changed during compilation".into());
+    }
     // Source or compiler swapping while compilation runs must invalidate the
     // locally asserted provenance. The open/read sequence is not an atomic
     // sandbox against hostile filesystem writers; see provenance documentation.
@@ -319,6 +330,10 @@ fn compile(opts: &Opts) -> Res {
     );
     write(&out_dir.join(format!("{name}.ll")), ir.as_bytes())?;
     write(&out_dir.join(format!("{name}.provenance.json")), provenance.as_bytes())?;
+    // Separate sidecar; never redefine the provenance format as if it
+    // included vendor imports. A lexical inventory is NOT authenticated
+    // compiler provenance.
+    write(&out_dir.join(format!("{name}.input-closure.json")), closure_after.as_bytes())?;
     println!("axp: compiled {name} -> {}", out_dir.join(format!("{name}.ll")).display());
     Ok(())
 }
@@ -781,6 +796,14 @@ fn plan(opts: &Opts) -> Res {
     if !provenance_meta.file_type().is_file() || provenance_meta.len() > 4096 {
         return Err("non-regular or oversized provenance file".into());
     }
+    // A build plan cannot use a stale/replayed local compiler-input inventory.
+    // This is only a local integrity prerequisite, not a signed release gate.
+    let observed_closure = input_closure::snapshot(&app)?;
+    let recorded_closure = fs::read(guest_dir.join(format!("{name}.input-closure.json")))
+        .map_err(|_| "build plan compiler input closure mismatch or stale sidecar".to_string())?;
+    if observed_closure.as_bytes() != recorded_closure.as_slice() {
+        return Err("build plan compiler input closure mismatch or stale sidecar".into());
+    }
     let provenance = String::from_utf8(
         pinned_worktree_bytes(repo, &provenance_path, &commit, PLAN_MAX_PROVENANCE_BYTES)?)
         .map_err(|e| format!("invalid provenance UTF-8: {e}"))?;
@@ -801,7 +824,10 @@ fn plan(opts: &Opts) -> Res {
     if tracked_sources != actual_sources || actual_sources.is_empty() {
         return Err("local AttoLang source-set differs from claimed Git tree".into());
     }
-    let mut pinned_sources = Vec::new();
+    // Provenance /2 fingerprints only files under apps/<name> (app-relative
+    // paths); /3 fingerprints the full import closure (workspace-relative
+    // paths, including vendored modules). Pin both sets.
+    let mut app_sources = Vec::new();
     let mut remaining = PLAN_MAX_SOURCE_TOTAL_BYTES;
     for source in &sources {
         let rel = source.strip_prefix(&app).map_err(|e| e.to_string())?;
@@ -809,9 +835,23 @@ fn plan(opts: &Opts) -> Res {
         let bytes = pinned_worktree_bytes(
             repo, source, &commit, PLAN_MAX_SOURCE_BYTES.min(remaining))?;
         remaining -= bytes.len() as u64;
-        pinned_sources.push((rel, bytes));
+        app_sources.push((rel, bytes));
     }
-    let current_source_hash = source_manifest::digest_entries_tagged(&pinned_sources, source_manifest::SOURCE_SET_V2_TAG)?;
+    let current_v2_hash = source_manifest::digest_entries_tagged(&app_sources, source_manifest::SOURCE_SET_V2_TAG)?;
+    let closed = source_manifest::source_closure(repo, &sources)?;
+    if closed.len() > PLAN_MAX_SOURCE_FILES {
+        return Err("too many AttoLang sources in build plan".into());
+    }
+    let mut closure_sources = Vec::new();
+    let mut remaining = PLAN_MAX_SOURCE_TOTAL_BYTES;
+    for source in &closed {
+        let rel = verified_git_path(repo, source)?;
+        let bytes = pinned_worktree_bytes(
+            repo, source, &commit, PLAN_MAX_SOURCE_BYTES.min(remaining))?;
+        remaining -= bytes.len() as u64;
+        closure_sources.push((rel, bytes));
+    }
+    let current_v3_hash = source_manifest::digest_entries_tagged(&closure_sources, source_manifest::SOURCE_GRAPH_V3_TAG)?;
     let ir_path = guest_dir.join(format!("{name}.ll"));
     let ir_meta = fs::symlink_metadata(&ir_path).map_err(|e| e.to_string())?;
     if !ir_meta.file_type().is_file() || ir_meta.len() > 64 * 1024 * 1024 {
@@ -823,7 +863,7 @@ fn plan(opts: &Opts) -> Res {
     // This remains a local build plan: a matching hash does NOT authenticate
     // the claimed compiler binary/source commit or certify guest execution.
     let verified = provenance_policy::inspect(
-        &provenance, &name, &current_source_hash, &current_ir_hash)?;
+        &provenance, &name, &current_v2_hash, &current_v3_hash, &current_ir_hash)?;
     println!(
         "{{\"schema\":\"attolang.atto-xp.build-plan/1\",\"target\":\"{target}\",\"abi\":{{\"major\":1,\"minor\":0}},\"source\":{{\"entry\":\"apps/{name}/main.atto\",\"commit\":\"{commit}\",\"tree\":\"{}\",\"fixtureSha256\":\"{}\"}},\"compiler\":{{\"backend\":\"llvm\",\"sourceCommit\":\"{}\",\"binarySha256\":\"{}\"}},\"delivery\":{{\"kind\":\"bundled-aot\",\"downloadedExecutableCode\":false,\"signatureRequired\":true}},\"permissions\":{{\"network\":false,\"camera\":false,\"location\":false}}}}",
         tree.trim(),
