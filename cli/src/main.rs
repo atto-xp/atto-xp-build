@@ -13,6 +13,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+// Every guest export has the exact portable signed-i64 ABI arity.
+const GUEST_ARITIES: [usize; 10] = [0, 0, 0, 2, 1, 2, 2, 2, 2, 3];
 const GUEST_EXPORTS: [&str; 10] = [
     "axp_guest_abi_major",
     "axp_guest_abi_minor",
@@ -32,17 +34,23 @@ const USAGE: &str = "axp: AttoXP command line
   axp new [dir]                            scaffold an app (default: starter)
   axp gen-strings <strings.axp> <out.atto> generate an app's string module
   axp compile [app-dir] [--out <dir>] [--compiler <oreslang-llvmc>]
+       [--compiler-sha256 <hex64>] [--compiler-source-head <git-sha>]
                                            compile .atto to portable guest IR
   axp vendor sync|check [--repo <dir>] [--workspace <dir>]
                                            refresh or verify vendored sources
   axp build --target <t> --app <dir> [--workspace <dir>]
   axp run   --target <t> --app <dir> [--workspace <dir>]
   axp test  [--target <t>] [--app <dir>]    run native smoke tests\n  axp smoke --target <t> --app <dir> [--workspace <dir>]
+       [--guest-origin compiler --compiler <path> --compiler-sha256 <hex64>
+        --compiler-source-head <git-sha>]
                                            build and drive the real widgets
   axp plan  --target <t> --app <dir>       print a build plan for atto-xp-build's checker
   axp package --target <t> --app <dir>     ad-hoc signed .app (macos only)
 
 From a scaffold root or app, build/run/test/plan default to that app and host.\nDesktop plan is a local preview only. Mobile plans require committed sources and guest provenance.\nTargets: macos linux windows ios-sim android
+Use --guest-origin compiler to forbid checked-in guest IR and require a
+freshly compiled guest, exact compiler binary digest and source Git HEAD.
+Without it, precompiled IR is allowed for development ONLY, not compiler proof.
 Environment: ATTOXP_COMPILER (oreslang-llvmc), ATTOXP_WORKSPACE (dir of repo checkouts)
 ";
 
@@ -60,6 +68,9 @@ impl Opts {
         while i < args.len() {
             if let Some(name) = args[i].strip_prefix("--") {
                 let value = args.get(i + 1).ok_or(format!("--{name} needs a value"))?;
+                if o.flags.iter().any(|(old, _)| old == name) {
+                    return Err(format!("duplicate flag --{name}"));
+                }
                 o.flags.push((name.to_string(), value.clone()));
                 i += 2;
             } else {
@@ -183,24 +194,49 @@ fn is_llvm_intrinsic(declaration: &str) -> bool {
 
 /// Fails closed: the output must be portable, freestanding, and export the full ABI.
 fn check_guest_ir(ir: &str) -> Res {
+    if ir.is_empty() || ir.len() > 20 * 1024 * 1024 {
+        return Err("empty or oversized compiler IR".into());
+    }
     for line in ir.lines() {
-        if line.starts_with("target triple") || line.starts_with("target datalayout") {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("target triple") || trimmed.starts_with("target datalayout") {
             return Err(format!("guest IR is target-specific: {line}"));
         }
-        if line.starts_with("declare ") && !is_llvm_intrinsic(line) {
+        if trimmed.starts_with("declare ") && !is_llvm_intrinsic(trimmed) {
             return Err(format!("guest needs a native runtime, which a guest may not: {line}"));
         }
     }
-    for name in GUEST_EXPORTS {
-        if !ir.contains(&format!("define i64 @{name}(")) {
-            return Err(format!("guest does not export {name}"));
+    for (name, arity) in GUEST_EXPORTS.iter().zip(GUEST_ARITIES.iter()) {
+        let needle = format!("define i64 @{name}(");
+        let defs: Vec<&str> = ir.lines().map(str::trim_start)
+            .filter(|line| line.starts_with(&needle)).collect();
+        if defs.len() != 1 {
+            return Err(format!("guest must define {name} exactly once"));
+        }
+        let after_name = defs[0].strip_prefix(&needle)
+            .ok_or("malformed ABI export header")?;
+        let (params, body) = after_name.split_once(')')
+            .ok_or("unterminated ABI export signature")?;
+        if !body.trim().starts_with('{') {
+            return Err(format!("guest export {name} has no function body"));
+        }
+        let arguments: Vec<&str> = if params.trim().is_empty() {
+            vec![]
+        } else {
+            params.split(',').collect()
+        };
+        if arguments.len() != *arity || arguments.iter().any(|p| {
+            let rest = p.trim_start().strip_prefix("i64").unwrap_or("");
+            !rest.is_empty() && !rest.trim_start().starts_with('%')
+        }) {
+            return Err(format!("guest export {name} has wrong signed-i64 ABI signature"));
         }
     }
     Ok(())
 }
 
 fn compile(opts: &Opts) -> Res {
-    opts.only(&["out", "compiler"])?;
+    opts.only(&["out", "compiler", "compiler-sha256", "compiler-source-head"])?;
     let app = PathBuf::from(opts.positional.first().ok_or("usage: axp compile <app-dir> --out <dir>")?);
     let out_dir = PathBuf::from(opts.need("out")?);
     let compiler = opts
@@ -208,10 +244,34 @@ fn compile(opts: &Opts) -> Res {
         .map(String::from)
         .or_else(|| std::env::var("ATTOXP_COMPILER").ok())
         .ok_or("no compiler: pass --compiler or set ATTOXP_COMPILER to oreslang-llvmc")?;
+    // Resolve only a file executable supplied by the operator, never the shell.
+    // The digest and Git HEAD pins are independent requirements for proof mode.
+    let compiler_metadata = fs::symlink_metadata(&compiler)
+        .map_err(|e| format!("{compiler}: {e}"))?;
+    if compiler_metadata.file_type().is_symlink() || !compiler_metadata.is_file() {
+        return Err("compiler path must be an ordinary file, not a symlink".into());
+    }
     let compiler = fs::canonicalize(&compiler).map_err(|e| format!("{compiler}: {e}"))?;
-    let name = fs::canonicalize(&app)
-        .map_err(|e| format!("{}: {e}", app.display()))?
-        .file_name()
+    let observed_binary_sha256 = sha256::hex(&read(&compiler)?);
+    if let Some(expected) = opts.flag("compiler-sha256") {
+        if expected.len() != 64 || !expected.bytes().all(|b|
+            b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || observed_binary_sha256 != expected {
+            return Err("compiler SHA-256 pin missing, noncanonical or mismatched".into());
+        }
+    }
+    let compiler_dir = compiler.parent().unwrap_or(Path::new("."));
+    let source_head = git_head(compiler_dir);
+    if let Some(expected) = opts.flag("compiler-source-head") {
+        if expected.len() != 40 || !expected.bytes().all(|b|
+            b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || source_head.as_deref() != Some(expected) {
+            return Err("compiler source Git HEAD missing, invalid or mismatched".into());
+        }
+    }
+    let app = fs::canonicalize(&app)
+        .map_err(|e| format!("{}: {e}", app.display()))?;
+    let name = app.file_name()
         .ok_or("app dir has no name")?
         .to_string_lossy()
         .into_owned();
@@ -220,6 +280,18 @@ fn compile(opts: &Opts) -> Res {
     if strings_src.exists() {
         gen_strings(&strings_src, &app.join("strings.atto"))?;
     }
+    // Bind the exact recursive .atto source graph before any compilation.
+    // The app convention is <workspace>/apps/<app>; imported vendored modules
+    // must be fingerprinted too, not only sources inside apps/<app>.
+    let source_root = app.parent().and_then(Path::parent)
+        .ok_or("AttoXP app must be in <workspace>/apps/<name>")?;
+    let source_snapshot = || -> Res<String> {
+        let mut initial = Vec::new();
+        atto_files(&app, &mut initial)?;
+        let closed = source_manifest::source_closure(source_root, &initial)?;
+        source_manifest::digest_files(source_root, &closed)
+    };
+    let source_sha256 = source_snapshot()?;
     let mut cmd = Command::new(&compiler);
     cmd.arg("--tree-shake");
     for export in GUEST_EXPORTS {
@@ -228,16 +300,20 @@ fn compile(opts: &Opts) -> Res {
     cmd.arg("--target=host").arg(app.join("main.atto"));
     let ir = capture(&mut cmd)?;
     check_guest_ir(&ir)?;
-
-    let mut sources = Vec::new();
-    atto_files(&app, &mut sources)?;
-    let source_sha256 = source_manifest::digest_files(&app, &sources)?;
-    let compiler_dir = compiler.parent().unwrap_or(Path::new("."));
+    // Source or compiler swapping while compilation runs must invalidate the
+    // locally asserted provenance. The open/read sequence is not an atomic
+    // sandbox against hostile filesystem writers; see provenance documentation.
+    if source_snapshot()? != source_sha256 {
+        return Err("AttoLang source/import graph changed during compilation".into());
+    }
+    if sha256::hex(&read(&compiler)?) != observed_binary_sha256 {
+        return Err("compiler bytes changed during compilation".into());
+    }
     let provenance = format!(
-        "{{\n  \"schema\": \"attolang.atto-xp.guest-provenance/2\",\n  \"app\": \"{}\",\n  \"compilerBackend\": \"llvm\",\n  \"compilerSourceCommit\": \"{}\",\n  \"compilerBinarySha256\": \"{}\",\n  \"sourceHashFormat\": \"atto-xp-source-set-v2\",\n  \"sourceSha256\": \"{}\",\n  \"irSha256\": \"{}\"\n}}\n",
+        "{{\n  \"schema\": \"attolang.atto-xp.guest-provenance/3\",\n  \"app\": \"{}\",\n  \"compilerBackend\": \"llvm\",\n  \"compilerSourceCommit\": \"{}\",\n  \"compilerBinarySha256\": \"{}\",\n  \"sourceHashFormat\": \"atto-xp-source-graph-v3\",\n  \"sourceSha256\": \"{}\",\n  \"irSha256\": \"{}\"\n}}\n",
         json_escape(&name),
-        git_head(compiler_dir).unwrap_or_else(|| "unknown".into()),
-        sha256::hex(&read(&compiler)?),
+        source_head.unwrap_or_else(|| "unknown".into()),
+        observed_binary_sha256,
         source_sha256,
         sha256::hex(ir.as_bytes()),
     );
@@ -377,10 +453,36 @@ fn platform_script(target: &str, workspace: &Path) -> Res<(PathBuf, &'static str
     Ok((workspace.join(repo).join(script), plat))
 }
 
+/* The platform receives a checked immutable-by-convention input digest.
+ * Platform-specific build scripts independently check the bytes before and
+ * after native compilation. This does NOT authenticate an external builder. */
+fn pinned_guest_digest(guest: &Path) -> Res<String> {
+    let metadata = fs::symlink_metadata(guest).map_err(|e| e.to_string())?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("compiled guest IR must be an ordinary non-symlink file".into());
+    }
+    Ok(sha256::hex(&read(guest)?))
+}
+
 /// Compiles the app if a compiler is available, otherwise uses IR already next
 /// to it, then hands off to the platform repo's own script.
 fn drive(opts: &Opts, action: Action) -> Res {
-    opts.only(&["target", "app", "workspace", "compiler"])?;
+    opts.only(&["target", "app", "workspace", "compiler",
+                "guest-origin", "compiler-sha256", "compiler-source-head"])?;
+    let origin = opts.flag("guest-origin").unwrap_or("auto");
+    if origin != "auto" && origin != "compiler" {
+        return Err("--guest-origin must be auto or compiler".into());
+    }
+    let has_compiler = opts.flag("compiler").is_some() || std::env::var("ATTOXP_COMPILER").is_ok();
+    if origin == "compiler" && (!has_compiler ||
+        opts.flag("compiler-sha256").is_none() ||
+        opts.flag("compiler-source-head").is_none()) {
+        return Err("compiler guest origin requires a compiler, exact SHA-256 and source HEAD".into());
+    }
+    if !has_compiler && (opts.flag("compiler-sha256").is_some() ||
+                         opts.flag("compiler-source-head").is_some()) {
+        return Err("compiler pins require a compiler".into());
+    }
     let target = opts.need("target")?;
     let app = fs::canonicalize(opts.need("app")?).map_err(|e| format!("--app: {e}"))?;
     let name = app.file_name().ok_or("app dir has no name")?.to_string_lossy().into_owned();
@@ -391,11 +493,12 @@ fn drive(opts: &Opts, action: Action) -> Res {
     }
     let out = app.join(".axp");
     let mut guest = out.join(format!("{name}.ll"));
-    let has_compiler = opts.flag("compiler").is_some() || std::env::var("ATTOXP_COMPILER").is_ok();
     if has_compiler {
         let mut flags = vec![("out".to_string(), out.to_string_lossy().into_owned())];
-        if let Some(c) = opts.flag("compiler") {
-            flags.push(("compiler".into(), c.into()));
+        for key in ["compiler", "compiler-sha256", "compiler-source-head"] {
+            if let Some(value) = opts.flag(key) {
+                flags.push((key.into(), value.into()));
+            }
         }
         compile(&Opts { positional: vec![app.to_string_lossy().into_owned()], flags })?;
     } else if !guest.exists() {
@@ -415,6 +518,14 @@ fn drive(opts: &Opts, action: Action) -> Res {
         c.arg(&script);
         c
     };
+    if origin == "compiler" {
+        cmd.env("AXP_REQUIRE_PINNED_GUEST", "1")
+            .env("AXP_GUEST_LL_SHA256", pinned_guest_digest(&guest)?);
+    } else {
+        // Never inherit stale evidence labels into a development-mode launch.
+        cmd.env_remove("AXP_REQUIRE_PINNED_GUEST")
+            .env_remove("AXP_GUEST_LL_SHA256");
+    }
     cmd.env("AXP_APP_NAME", &name)
         .env("AXP_GUEST_LL", &guest)
         .env("AXP_SMOKE_C", app.join("smoke.c"))
@@ -700,7 +811,7 @@ fn plan(opts: &Opts) -> Res {
         remaining -= bytes.len() as u64;
         pinned_sources.push((rel, bytes));
     }
-    let current_source_hash = source_manifest::digest_entries(&pinned_sources)?;
+    let current_source_hash = source_manifest::digest_entries_tagged(&pinned_sources, source_manifest::SOURCE_SET_V2_TAG)?;
     let ir_path = guest_dir.join(format!("{name}.ll"));
     let ir_meta = fs::symlink_metadata(&ir_path).map_err(|e| e.to_string())?;
     if !ir_meta.file_type().is_file() || ir_meta.len() > 64 * 1024 * 1024 {
@@ -725,7 +836,8 @@ fn plan(opts: &Opts) -> Res {
 
 /// Store signing needs credentials and a device; refuse rather than pretend.
 fn package(opts: &Opts) -> Res {
-    opts.only(&["target", "app", "workspace", "compiler"])?;
+    opts.only(&["target", "app", "workspace", "compiler",
+                "guest-origin", "compiler-sha256", "compiler-source-head"])?;
     if opts.need("target")? != "macos" {
         return Err("axp package only covers macos (ad-hoc). Release signing for iOS and Android is not implemented".into());
     }
@@ -832,7 +944,11 @@ mod tests {
     use super::*;
 
     fn good_ir() -> String {
-        GUEST_EXPORTS.iter().map(|n| format!("define i64 @{n}() {{\n}}\n")).collect()
+        GUEST_EXPORTS.iter().zip(GUEST_ARITIES.iter()).map(|(n, count)| {
+            let args = (0..*count).map(|i| format!("i64 %arg{i}"))
+                .collect::<Vec<_>>().join(", ");
+            format!("define i64 @{n}({args}) {{\nentry:\n ret i64 0\n}}\n")
+        }).collect()
     }
 
     #[test]
@@ -846,6 +962,15 @@ mod tests {
         assert!(check_guest_ir(&format!("target datalayout = \"e\"\n{}", good_ir())).is_err());
         assert!(check_guest_ir(&format!("declare i64 @ores_string_literal(ptr)\n{}", good_ir())).is_err());
         assert!(check_guest_ir(&good_ir().replace("axp_guest_update", "other")).is_err());
+        assert!(check_guest_ir(&format!("  target triple = \"x\"\n{}", good_ir())).is_err());
+        assert!(check_guest_ir(&good_ir().replace(
+            "define i64 @axp_guest_update(i64 %arg0, i64 %arg1)",
+            "define i64 @axp_guest_update(i64 %arg0)"
+        )).is_err());
+        assert!(check_guest_ir(&format!("{}\ndefine i64 @axp_guest_init() {{}}", good_ir())).is_err());
+        assert!(check_guest_ir(&good_ir().replace(
+            "define i64 @axp_guest_init() {", "; define i64 @axp_guest_init() {"
+        )).is_err());
     }
 
     #[test]
@@ -864,6 +989,33 @@ mod tests {
         assert_eq!(o.flag("target"), Some("macos"));
         assert!(o.only(&["app"]).is_err());
         assert!(Opts::parse(&["--target".to_string()]).is_err());
+        assert!(Opts::parse(&["--target".to_string(), "macos".to_string(),
+            "--target".to_string(), "linux".to_string()]).is_err());
+    }
+
+    #[test]
+    fn verified_guest_origin_requires_all_cryptographic_pins_before_platform_dispatch() {
+        let args: Vec<String> = ["build", "--target", "linux", "--app", ".",
+            "--guest-origin", "compiler"].iter().map(|s| s.to_string()).collect();
+        assert!(real_main(&args).unwrap_err().contains("compiler guest origin requires"));
+        let bad: Vec<String> = ["build", "--target", "linux", "--app", ".",
+            "--guest-origin", "stored-ir"].iter().map(|s| s.to_string()).collect();
+        assert!(real_main(&bad).unwrap_err().contains("--guest-origin must"));
+    }
+
+    #[test]
+    fn compiled_guest_ir_digest_is_bytes_and_rejects_missing_inputs() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("attoxp-guest-{}-{n}.ll",
+            std::process::id()));
+        std::fs::write(&path, b"define i64 @demo() { ret i64 42 }").unwrap();
+        let a = pinned_guest_digest(&path).unwrap();
+        assert_eq!(a.len(), 64);
+        std::fs::write(&path, b"define i64 @demo() { ret i64 43 }").unwrap();
+        assert_ne!(pinned_guest_digest(&path).unwrap(), a);
+        std::fs::remove_file(&path).unwrap();
+        assert!(pinned_guest_digest(&path).is_err());
     }
 
     #[test]
