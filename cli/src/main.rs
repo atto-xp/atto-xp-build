@@ -797,10 +797,17 @@ fn plan(opts: &Opts) -> Res {
         return Err("non-regular or oversized provenance file".into());
     }
     // A build plan cannot use a stale/replayed local compiler-input inventory.
-    // This is only a local integrity prerequisite, not a signed release gate.
+    // The recorded sidecar must be the pinned Git HEAD blob, not a live
+    // worktree file. This is only a local integrity prerequisite, not a
+    // signed release gate.
+    let sidecar_path = guest_dir.join(format!("{name}.input-closure.json"));
+    let sidecar_meta = fs::symlink_metadata(&sidecar_path).map_err(|e| e.to_string())?;
+    if !sidecar_meta.file_type().is_file() || sidecar_meta.len() > PLAN_MAX_SOURCE_BYTES {
+        return Err("non-regular or oversized compiler input closure sidecar".into());
+    }
     let observed_closure = input_closure::snapshot(&app)?;
-    let recorded_closure = fs::read(guest_dir.join(format!("{name}.input-closure.json")))
-        .map_err(|_| "build plan compiler input closure mismatch or stale sidecar".to_string())?;
+    let recorded_closure = pinned_worktree_bytes(
+        repo, &sidecar_path, &commit, PLAN_MAX_SOURCE_BYTES)?;
     if observed_closure.as_bytes() != recorded_closure.as_slice() {
         return Err("build plan compiler input closure mismatch or stale sidecar".into());
     }
