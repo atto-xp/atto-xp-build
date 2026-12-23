@@ -37,6 +37,8 @@ fn fixture() -> Fixture {
     let mut script = String::from("#!/bin/sh\nset -e\n");
     script.push_str("if [ -n \"$AXP_CALLED_MARKER\" ]; then printf called > \"$AXP_CALLED_MARKER\"; fi\n");
     script.push_str("if [ -n \"$AXP_MUTATE_VENDOR\" ]; then printf '\\n// changed\\n' >> \"$AXP_MUTATE_VENDOR\"; fi\n");
+    script.push_str("if [ -n \"$AXP_FAIL_COMPILER\" ]; then exit 23; fi\n");
+    script.push_str("if [ -n \"$AXP_MUTATE_COMPILER\" ]; then printf '\\n# modified binary\\n' >> \"$0\"; fi\n");
     script.push_str("cat <<'IR'\n");
     const ARITIES: [usize; 10] = [0, 0, 0, 2, 1, 2, 2, 2, 2, 3];
     for (name, arity) in EXPORTS.iter().zip(ARITIES.iter()) {
@@ -73,7 +75,8 @@ fn axp(f: &Fixture, mode: &str) -> Command {
             .arg(f.root.join("apps/counter"));
     }
     c.env_remove("NODE_OPTIONS").env_remove("NODE_PATH")
-        .env_remove("AXP_CALLED_MARKER").env_remove("AXP_MUTATE_VENDOR");
+        .env_remove("AXP_CALLED_MARKER").env_remove("AXP_MUTATE_VENDOR")
+        .env_remove("AXP_FAIL_COMPILER").env_remove("AXP_MUTATE_COMPILER");
     c
 }
 fn err(result: &Output) -> String { String::from_utf8_lossy(&result.stderr).into_owned() }
@@ -200,4 +203,120 @@ fn symlinked_closure_sidecar_is_rejected_without_dereference() {
     assert!(denied.stdout.is_empty());
     assert!(err(&denied).contains("non-regular or oversized compiler input closure sidecar"),
         "{}",err(&denied));
+}
+
+
+#[test]
+fn git_plumbing_override_denies_plan_without_json_output() {
+    let f=fixture(); compile(&f); commit(&f);
+    let denied=axp(&f,"plan")
+        .env("GIT_INDEX_FILE",f.root.join("forged-index"))
+        .output().expect("axp");
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+    assert!(err(&denied).contains("Git identity environment override"),"{}",err(&denied));
+}
+#[test]
+fn git_plumbing_override_denies_compile_before_compiler_execution() {
+    let f=fixture();
+    let marker=f.root.join("compiler-executed");
+    let denied=axp(&f,"compile")
+        .env("GIT_DIR",f.root.join("forged-git"))
+        .env("AXP_CALLED_MARKER",&marker)
+        .output().expect("axp");
+    assert!(!denied.status.success());
+    assert!(err(&denied).contains("Git identity environment override"),"{}",err(&denied));
+    assert!(!marker.exists());
+    assert!(!f.root.join("guest/counter.ll").exists());
+}
+#[test]
+fn nested_checkout_path_cannot_claim_parent_git_toplevel() {
+    let f=fixture();
+    let nested=f.root.join("nested/apps/counter");
+    write(&nested.join("main.atto"), b"pub fnc x(): int { return 0; }\n");
+    let denied=Command::new(env!("CARGO_BIN_EXE_axp"))
+        .arg("plan").arg("--target").arg("android")
+        .arg("--app").arg(&nested).output().expect("axp");
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+    assert!(err(&denied).contains("Git toplevel differs"),"{}",err(&denied));
+}
+#[test]
+fn committed_executable_bit_is_not_a_regular_git_source_blob() {
+    let f=fixture(); compile(&f); commit(&f);
+    let status=Command::new("git").arg("-C").arg(&f.root)
+        .args(["update-index","--chmod=+x","guest/counter.ll"])
+        .status().expect("update-index");
+    assert!(status.success());
+    let done=Command::new("git").arg("-C").arg(&f.root)
+        .args(["commit","-qm","change committed mode only"])
+        .status().expect("git commit");
+    assert!(done.success());
+    let denied=axp(&f,"plan").output().expect("axp");
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+    assert!(err(&denied).contains("not ordinary committed 100644 blob"),"{}",err(&denied));
+}
+#[test]
+fn existing_publication_barrier_denies_plan_and_recompilation() {
+    let f=fixture(); compile(&f); commit(&f);
+    let ir=f.root.join("guest/counter.ll");
+    let original=fs::read(&ir).expect("original");
+    write(&f.root.join("guest/counter.incomplete"),b"interrupted\n");
+    let denied=axp(&f,"plan").output().expect("axp");
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+    assert!(err(&denied).contains("incomplete artifact publication"),"{}",err(&denied));
+    let compile_denied=axp(&f,"compile").output().expect("axp");
+    assert!(!compile_denied.status.success());
+    assert!(fs::read(ir).expect("old ir remains").eq(&original));
+}
+#[test]
+fn compiler_failure_does_not_publish_partial_artifacts() {
+    let f=fixture();
+    let denied=axp(&f,"compile").env("AXP_FAIL_COMPILER","1")
+        .output().expect("axp");
+    assert!(!denied.status.success());
+    assert!(!f.root.join("guest/counter.ll").exists());
+    assert!(!f.root.join("guest/counter.provenance.json").exists());
+    assert!(!f.root.join("guest/counter.input-closure.json").exists());
+    assert!(!f.root.join("guest/counter.incomplete").exists());
+}
+#[test]
+fn symlinked_guest_ir_destination_cannot_overwrite_external_sentinel() {
+    let f=fixture();
+    let sentinel=f.root.join("outside-ir");
+    write(&sentinel,b"UNCHANGED");
+    fs::create_dir_all(f.root.join("guest")).expect("mkdir");
+    symlink(&sentinel,f.root.join("guest/counter.ll")).expect("symlink");
+    let denied=axp(&f,"compile").output().expect("axp");
+    assert!(!denied.status.success());
+    assert!(err(&denied).contains("unsafe artifact destination"),"{}",err(&denied));
+    assert_eq!(fs::read(sentinel).expect("sentinel"),b"UNCHANGED");
+    assert!(!f.root.join("guest/counter.incomplete").exists());
+}
+
+#[test]
+fn compiler_modifying_itself_during_execution_cannot_mint_provenance() {
+    let f=fixture();
+    let denied=axp(&f,"compile").env("AXP_MUTATE_COMPILER","1")
+        .output().expect("axp");
+    assert!(!denied.status.success());
+    assert!(err(&denied).contains("compiler binary or source HEAD changed"),"{}",err(&denied));
+    assert!(!f.root.join("guest/counter.ll").exists());
+    assert!(!f.root.join("guest/counter.provenance.json").exists());
+    assert!(!f.root.join("guest/counter.input-closure.json").exists());
+}
+#[test]
+fn symlinked_output_root_is_rejected_before_artifact_publication() {
+    let f=fixture();
+    let target=f.root.join("foreign");
+    fs::create_dir_all(&target).expect("mkdir foreign");
+    symlink(&target,f.root.join("guest")).expect("symlink guest");
+    let denied=axp(&f,"compile").output().expect("axp");
+    assert!(!denied.status.success());
+    assert!(err(&denied).contains("output root must not be a symlink"),"{}",err(&denied));
+    assert!(!target.join("counter.ll").exists());
+    assert!(!target.join("counter.provenance.json").exists());
+    assert!(!target.join("counter.input-closure.json").exists());
 }
