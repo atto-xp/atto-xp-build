@@ -88,64 +88,131 @@ pub fn require_complete(root: &Path, name: &str) -> Res {
     }
 }
 
-fn publish_with_fault(root: &Path, name: &str, ir: &[u8], provenance: &[u8],
-               closure: &[u8], fail_after_first: bool) -> Res {
-    if !valid_name(name) {
-        return Err("invalid artifact name".into());
-    }
-    if ir.is_empty() || ir.len() > 64 * 1024 * 1024 ||
-       provenance.is_empty() || provenance.len() > 4096 ||
-       closure.is_empty() || closure.len() > 4 * 1024 * 1024 {
-        return Err("empty or oversized artifact payload".into());
-    }
-    let root = ensure_output_dir(root)?;
-    require_complete(&root, name)?;
-
-    let destination = [
-        root.join(format!("{name}.ll")),
-        root.join(format!("{name}.provenance.json")),
-        root.join(format!("{name}.input-closure.json")),
-    ];
-    for path in &destination { check_regular_or_missing(path)?; }
-
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)
-        .map_err(|e| format!("artifact clock: {e}"))?.as_nanos();
-    let mut stages = Staging { names: Vec::new() };
-    let pending = [
-        stage(&root, name, "ir", ir, nonce, 0, &mut stages)?,
-        stage(&root, name, "provenance", provenance, nonce, 1, &mut stages)?,
-        stage(&root, name, "closure", closure, nonce, 2, &mut stages)?,
-    ];
-    let barrier = root.join(format!("{name}.incomplete"));
-    let mut marker = OpenOptions::new().write(true).create_new(true).open(&barrier)
-        .map_err(|e| format!("artifact publication lock exists or cannot be created: {e}"))?;
-    marker.write_all(b"ATTOXP_PUBLICATION_INCOMPLETE\n")
-        .and_then(|_| marker.sync_all())
-        .map_err(|e| format!("durable publication marker failed: {e}"))?;
-    marker.sync_all().map_err(|e| format!("durable publication marker failed: {e}"))?;
-    drop(marker);
-    sync_dir(&root)?;
-
-    // Once the marker exists, NEVER erase it on an error. A failed rename,
-    // crash, or power loss must fail the subsequent plan until manual audit.
-    for (index, (src, dst)) in pending.iter().zip(&destination).enumerate() {
-        check_regular_or_missing(dst)?;
-        fs::rename(src, dst).map_err(|e|
-            format!("artifact rename failed; incomplete marker retained: {e}"))?;
-        if fail_after_first && index == 0 {
-            return Err("simulated interruption after first file rename".into());
-        }
-    }
-    sync_dir(&root)?;
-    fs::remove_file(&barrier)
-        .map_err(|e| format!("cannot finalize artifact publication: {e}"))?;
-    sync_dir(&root)?;
-    Ok(())
+/// Durable, exclusive build-attempt claim acquired BEFORE invoking the compiler.
+/// A contender fails at begin(), not after spending time compiling the same app.
+/// In-process errors before any final-file rename release the claim; a crash
+/// leaves a marker that requires manual inspection/recovery.
+pub struct BuildLease {
+    root: PathBuf,
+    name: String,
+    publishing: bool,
+    completed: bool,
 }
 
+impl BuildLease {
+    pub fn begin(root: &Path, name: &str) -> Res<Self> {
+        if !valid_name(name) {
+            return Err("invalid artifact name".into());
+        }
+        let root = ensure_output_dir(root)?;
+        require_complete(&root, name)?;
+        let barrier = root.join(format!("{name}.incomplete"));
+        // Atomic create_new serializes cooperating compilers per app.
+        // Do NOT delete another process's pre-existing marker.
+        let mut marker = OpenOptions::new().write(true).create_new(true).open(&barrier)
+            .map_err(|e| format!("active or incomplete compilation; build lease denied: {e}"))?;
+        marker.write_all(b"ATTOXP_COMPILATION_INCOMPLETE\n")
+            .and_then(|_| marker.sync_all())
+            .map_err(|e| format!("durable compilation marker failed: {e}"))?;
+        drop(marker);
+        // A sync error leaves the marker behind, conservatively denying plan.
+        sync_dir(&root)?;
+        Ok(Self {
+            root,
+            name: name.to_string(),
+            publishing: false,
+            completed: false,
+        })
+    }
+
+    pub fn publish(&mut self, ir: &[u8], provenance: &[u8], closure: &[u8]) -> Res {
+        self.publish_with_fault(ir, provenance, closure, None)
+    }
+
+    // Fault phase 0: after durable marker; 1..=3: after each rename;
+    // 4: after directory sync before marker removal. None: ordinary use.
+    // Production always passes None; fault phases are only used in tests.
+    fn publish_with_fault(&mut self, ir: &[u8], provenance: &[u8],
+                          closure: &[u8], fault_phase: Option<usize>) -> Res {
+        if self.completed || self.publishing {
+            return Err("build lease has already entered artifact publication".into());
+        }
+        if ir.is_empty() || ir.len() > 64 * 1024 * 1024 ||
+           provenance.is_empty() || provenance.len() > 4096 ||
+           closure.is_empty() || closure.len() > 4 * 1024 * 1024 {
+            return Err("empty or oversized artifact payload".into());
+        }
+
+        let name = &self.name;
+        let root = &self.root;
+        let destination = [
+            root.join(format!("{name}.ll")),
+            root.join(format!("{name}.provenance.json")),
+            root.join(format!("{name}.input-closure.json")),
+        ];
+        for path in &destination {
+            check_regular_or_missing(path)?;
+        }
+
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)
+            .map_err(|e| format!("artifact clock: {e}"))?.as_nanos();
+        let mut stages = Staging { names: Vec::new() };
+        let pending = [
+            stage(root, name, "ir", ir, nonce, 0, &mut stages)?,
+            stage(root, name, "provenance", provenance, nonce, 1, &mut stages)?,
+            stage(root, name, "closure", closure, nonce, 2, &mut stages)?,
+        ];
+
+        // After this point, any error must retain .incomplete, even if the
+        // first final-file rename never happened: recovery is explicit.
+        self.publishing = true;
+        if fault_phase == Some(0) {
+            return Err("simulated interruption after durable lease".into());
+        }
+        for (index, (src, dst)) in pending.iter().zip(&destination).enumerate() {
+            check_regular_or_missing(dst)?;
+            fs::rename(src, dst).map_err(|e|
+                format!("artifact rename failed; incomplete marker retained: {e}"))?;
+            if fault_phase == Some(index + 1) {
+                return Err(format!("simulated interruption after rename {}", index + 1));
+            }
+        }
+        sync_dir(root)?;
+        if fault_phase == Some(4) {
+            return Err("simulated interruption after artifact directory sync".into());
+        }
+        let barrier = root.join(format!("{name}.incomplete"));
+        fs::remove_file(&barrier)
+            .map_err(|e| format!("cannot finalize artifact publication: {e}"))?;
+        // The absence of the marker must be durable before returning success.
+        sync_dir(root)?;
+        self.completed = true;
+        Ok(())
+    }
+}
+impl Drop for BuildLease {
+    fn drop(&mut self) {
+        if !self.completed && !self.publishing {
+            // Only early, in-process failures can safely revert a lease. A
+            // crash always retains the marker; never clean it on a retry.
+            let marker = self.root.join(format!("{}.incomplete", self.name));
+            let _ = fs::remove_file(marker);
+            let _ = sync_dir(&self.root);
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn publish(root: &Path, name: &str, ir: &[u8], provenance: &[u8],
                closure: &[u8]) -> Res {
-    publish_with_fault(root, name, ir, provenance, closure, false)
+    let mut lease = BuildLease::begin(root, name)?;
+    lease.publish(ir, provenance, closure)
+}
+#[cfg(test)]
+fn publish_with_fault(root: &Path, name: &str, ir: &[u8],
+                      provenance: &[u8], closure: &[u8], phase: usize) -> Res {
+    let mut lease = BuildLease::begin(root, name)?;
+    lease.publish_with_fault(ir, provenance, closure, Some(phase))
 }
 
 /// Write a single generated source through a same-directory create_new+rename
@@ -201,7 +268,7 @@ mod tests {
     fn interrupted_partial_rename_leaves_durable_plan_denial() {
         let f=fixture();
         publish(&f.0,"counter",b"old",b"old-metadata",b"old-closure").unwrap();
-        let failed=publish_with_fault(&f.0,"counter",b"new",b"new-metadata",b"new-closure",true);
+        let failed=publish_with_fault(&f.0,"counter",b"new",b"new-metadata",b"new-closure",1);
         assert!(failed.unwrap_err().contains("simulated interruption"));
         assert!(require_complete(&f.0,"counter").is_err());
         assert_eq!(fs::read(f.0.join("counter.ll")).unwrap(), b"new");
@@ -230,4 +297,81 @@ mod tests {
         assert!(require_complete(&f.0,"counter").is_err());
         assert!(publish(&f.0,"counter",b"x",b"y",b"z").is_err());
     }
+    #[test]
+    fn two_compilers_cannot_hold_the_same_application_lease() {
+        let f=fixture();
+        let first=BuildLease::begin(&f.0,"counter").unwrap();
+        assert!(require_complete(&f.0,"counter").is_err());
+        let denied=BuildLease::begin(&f.0,"counter");
+        assert!(denied.err().unwrap().contains("incomplete artifact publication"));
+        // A failed second begin must never remove a first builder's marker.
+        assert!(f.0.join("counter.incomplete").exists());
+        drop(first);
+        assert!(require_complete(&f.0,"counter").is_ok());
+        let mut retry=BuildLease::begin(&f.0,"counter").unwrap();
+        retry.publish(b"ir",b"meta",b"closure").unwrap();
+        assert!(require_complete(&f.0,"counter").is_ok());
+        assert_eq!(fs::read(f.0.join("counter.ll")).unwrap(),b"ir");
+    }
+
+    #[test]
+    fn prepublication_error_releases_lease_without_touching_previous_generation() {
+        let f=fixture();
+        publish(&f.0,"counter",b"old-ir",b"old-meta",b"old-closure").unwrap();
+        let mut lease=BuildLease::begin(&f.0,"counter").unwrap();
+        assert!(lease.publish(b"",b"metadata",b"closure").is_err());
+        drop(lease);
+        assert!(require_complete(&f.0,"counter").is_ok());
+        assert_eq!(fs::read(f.0.join("counter.ll")).unwrap(),b"old-ir");
+        assert_eq!(fs::read(f.0.join("counter.provenance.json")).unwrap(),b"old-meta");
+        assert_eq!(fs::read(f.0.join("counter.input-closure.json")).unwrap(),b"old-closure");
+    }
+
+    #[test]
+    fn interruption_at_every_publication_boundary_denies_plan() {
+        for phase in 0..=4 {
+            let f=fixture();
+            publish(&f.0,"counter",b"old-ir",b"old-meta",b"old-closure").unwrap();
+            let interrupted=publish_with_fault(&f.0,"counter",
+                b"new-ir",b"new-meta",b"new-closure",phase);
+            assert!(interrupted.unwrap_err().contains("simulated interruption"),
+                    "phase {phase}");
+            assert!(require_complete(&f.0,"counter").is_err(),"phase {phase}");
+            assert!(f.0.join("counter.incomplete").exists(),"phase {phase}");
+            let expected=[
+                if phase>=1 {&b"new-ir"[..]} else {&b"old-ir"[..]},
+                if phase>=2 {&b"new-meta"[..]} else {&b"old-meta"[..]},
+                if phase>=3 {&b"new-closure"[..]} else {&b"old-closure"[..]},
+            ];
+            for (name,want) in [
+                ("counter.ll",expected[0]),
+                ("counter.provenance.json",expected[1]),
+                ("counter.input-closure.json",expected[2]),
+            ] {
+                assert_eq!(fs::read(f.0.join(name)).unwrap(),want,"{name} phase {phase}");
+            }
+            for entry in fs::read_dir(&f.0).unwrap() {
+                let name=entry.unwrap().file_name();
+                assert!(!name.to_string_lossy().contains(".axp-stage-"),
+                    "temporary file leaked after interrupted phase {phase}");
+            }
+        }
+    }
+
+    #[test]
+    fn generated_source_destination_symlink_does_not_change_external_file() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let f=fixture();
+            let external=f.0.join("outside");
+            fs::write(&external,b"unchanged").unwrap();
+            let output=f.0.join("strings.atto");
+            symlink(&external,&output).unwrap();
+            assert!(replace_generated(&output,b"attacker").is_err());
+            assert_eq!(fs::read(external).unwrap(),b"unchanged");
+        }
+    }
+
+
 }

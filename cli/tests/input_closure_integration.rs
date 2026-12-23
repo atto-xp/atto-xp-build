@@ -39,6 +39,7 @@ fn fixture() -> Fixture {
     script.push_str("if [ -n \"$AXP_MUTATE_VENDOR\" ]; then printf '\\n// changed\\n' >> \"$AXP_MUTATE_VENDOR\"; fi\n");
     script.push_str("if [ -n \"$AXP_FAIL_COMPILER\" ]; then exit 23; fi\n");
     script.push_str("if [ -n \"$AXP_MUTATE_COMPILER\" ]; then printf '\\n# modified binary\\n' >> \"$0\"; fi\n");
+    script.push_str("if [ -n \"$AXP_READY_FILE\" ]; then printf ready > \"$AXP_READY_FILE\"; while [ ! -f \"$AXP_RELEASE_FILE\" ]; do sleep 0.1; done; fi\n");
     script.push_str("cat <<'IR'\n");
     const ARITIES: [usize; 10] = [0, 0, 0, 2, 1, 2, 2, 2, 2, 3];
     for (name, arity) in EXPORTS.iter().zip(ARITIES.iter()) {
@@ -76,7 +77,8 @@ fn axp(f: &Fixture, mode: &str) -> Command {
     }
     c.env_remove("NODE_OPTIONS").env_remove("NODE_PATH")
         .env_remove("AXP_CALLED_MARKER").env_remove("AXP_MUTATE_VENDOR")
-        .env_remove("AXP_FAIL_COMPILER").env_remove("AXP_MUTATE_COMPILER");
+        .env_remove("AXP_FAIL_COMPILER").env_remove("AXP_MUTATE_COMPILER")
+        .env_remove("AXP_READY_FILE").env_remove("AXP_RELEASE_FILE");
     c
 }
 fn err(result: &Output) -> String { String::from_utf8_lossy(&result.stderr).into_owned() }
@@ -319,4 +321,111 @@ fn symlinked_output_root_is_rejected_before_artifact_publication() {
     assert!(!target.join("counter.ll").exists());
     assert!(!target.join("counter.provenance.json").exists());
     assert!(!target.join("counter.input-closure.json").exists());
+}
+
+
+#[test]
+fn in_flight_compile_lease_blocks_second_compiler_and_build_plan() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+    let f=fixture();
+    compile(&f);
+    commit(&f);
+    let ready=f.root.join("first-compiler-ready");
+    let release=f.root.join("allow-first-compiler-to-complete");
+    let marker=f.root.join("second-compiler-invoked");
+    let mut first=axp(&f,"compile")
+        .env("AXP_READY_FILE",&ready).env("AXP_RELEASE_FILE",&release)
+        .spawn().expect("first axp");
+    let deadline=Instant::now()+Duration::from_secs(10);
+    while !ready.exists() && Instant::now() < deadline {
+        if let Some(code)=first.try_wait().expect("try wait") {
+            panic!("first compiler exited unexpectedly: {code}");
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    if !ready.exists() {
+        let _=first.kill();
+        let _=first.wait();
+        panic!("first fake compiler never entered its hold point");
+    }
+    assert!(f.root.join("guest/counter.incomplete").exists());
+    let pending_plan=axp(&f,"plan").output().expect("axp plan while compiling");
+    assert!(!pending_plan.status.success());
+    assert!(pending_plan.stdout.is_empty());
+    assert!(err(&pending_plan).contains("incomplete artifact publication"),
+        "{}",err(&pending_plan));
+    let contender=axp(&f,"compile").env("AXP_CALLED_MARKER",&marker)
+        .output().expect("second axp");
+    assert!(!contender.status.success());
+    assert!(!marker.exists(),"second compiler started despite active lease");
+    assert!(err(&contender).contains("incomplete artifact publication")
+        || err(&contender).contains("active or incomplete compilation"));
+    write(&release,b"resume");
+    let finished=first.wait().expect("first axp wait");
+    assert!(finished.success(),"first compilation failed: {finished}");
+    assert!(!f.root.join("guest/counter.incomplete").exists());
+    // The in-flight compile legitimately re-mints provenance against the
+    // post-commit HEAD; plan pins artifacts to HEAD, so commit them first.
+    commit(&f);
+    let after=axp(&f,"plan").output().expect("plan after first compiler");
+    assert!(after.status.success(),"{}",err(&after));
+}
+
+
+#[test]
+fn killed_parent_compiler_process_leaves_crash_gate_for_manual_recovery() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+    let f=fixture();
+    compile(&f);
+    commit(&f);
+    let ready=f.root.join("killed-compiler-ready");
+    let release=f.root.join("release-orphaned-fake-compiler");
+    let mut first=axp(&f,"compile")
+        .env("AXP_READY_FILE",&ready).env("AXP_RELEASE_FILE",&release)
+        .spawn().expect("axp process");
+    let deadline=Instant::now()+Duration::from_secs(10);
+    while !ready.exists() && Instant::now()<deadline {
+        if let Some(code)=first.try_wait().expect("try wait") {
+            panic!("compiler died before kill point: {code}");
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    if !ready.exists() {
+        let _=first.kill();
+        let _=first.wait();
+        panic!("fake compiler did not signal ready");
+    }
+    assert!(f.root.join("guest/counter.incomplete").exists());
+    first.kill().expect("kill axp parent");
+    let status=first.wait().expect("reap killed axp parent");
+    assert!(!status.success());
+    // Let the fake shell process finish even though its axp parent was killed.
+    write(&release,b"resume");
+    assert!(f.root.join("guest/counter.incomplete").exists(),
+        "crashed build lease was incorrectly cleaned");
+    let denied=axp(&f,"plan").output().expect("plan");
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+    assert!(err(&denied).contains("incomplete artifact publication"),"{}",err(&denied));
+    let retry=axp(&f,"compile").output().expect("retry");
+    assert!(!retry.status.success());
+    assert!(err(&retry).contains("incomplete artifact publication")
+        || err(&retry).contains("active or incomplete compilation"),"{}",err(&retry));
+}
+
+#[test]
+fn compiler_failure_before_publication_releases_lease_and_retains_old_generation() {
+    let f=fixture(); compile(&f); commit(&f);
+    let ir=f.root.join("guest/counter.ll");
+    let before=fs::read(&ir).expect("previous committed IR");
+    let denied=axp(&f,"compile").env("AXP_FAIL_COMPILER","1")
+        .output().expect("failing compiler");
+    assert!(!denied.status.success());
+    assert!(!f.root.join("guest/counter.incomplete").exists(),
+        "ordinary compiler error should release prepublication lease");
+    assert_eq!(fs::read(&ir).unwrap(),before);
+    let plan=axp(&f,"plan").output().expect("plan");
+    assert!(plan.status.success(),"{}",err(&plan));
 }
