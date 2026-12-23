@@ -55,7 +55,12 @@ echo "$AXP_ACTION"
     let compiled = Command::new(env!("CARGO_BIN_EXE_axp")).arg("compile")
         .current_dir(ws.join("starter")).env("ATTOXP_COMPILER", &compiler).output().unwrap();
     assert!(compiled.status.success(), "{compiled:?}");
-    assert!(app.join(".axp/starter.provenance.json").is_file());
+    // Compile publishes an immutable generation under .axp; resolve the
+    // selected generation through its atomic pointer.
+    let pointer = fs::read_to_string(app.join(".axp/starter.current")).unwrap();
+    let id = pointer.strip_prefix("atto-xp-generation-v1\n")
+        .and_then(|s| s.strip_suffix('\n')).unwrap();
+    assert!(app.join(format!(".axp/generations/starter/{id}/starter.provenance.json")).is_file());
     assert!(run(&["plan"], true).contains("local-preview/1"));
     run(&["plan", "--target", "android"], false);
     for (cmd, action) in [("run","run"), ("test","smoke"), ("smoke","smoke"), ("build","build")] {
