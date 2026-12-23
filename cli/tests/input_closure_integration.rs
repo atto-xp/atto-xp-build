@@ -86,6 +86,15 @@ fn compile(f: &Fixture) {
     let result = axp(f, "compile").output().expect("axp");
     assert!(result.status.success(), "{}", err(&result));
 }
+/// Resolve only the currently selected immutable guest generation.
+fn active_file(f: &Fixture, file_name: &str) -> PathBuf {
+    let pointer=fs::read_to_string(f.root.join("guest/counter.current"))
+        .expect("active generation pointer");
+    let id=pointer.strip_prefix("atto-xp-generation-v1\n")
+        .and_then(|s|s.strip_suffix('\n')).expect("canonical pointer");
+    assert_eq!(id.len(),64);
+    f.root.join("guest/generations/counter").join(id).join(file_name)
+}
 fn commit(f: &Fixture) {
     for args in [
         vec!["init", "-q"], vec!["config", "user.name", "AttoXP Test"],
@@ -100,13 +109,13 @@ fn commit(f: &Fixture) {
 #[test]
 fn actual_cli_compile_writes_distinct_local_closure_and_v2_provenance() {
     let f=fixture(); compile(&f);
-    let closure=fs::read_to_string(f.root.join("guest/counter.input-closure.json")).expect("closure");
-    let meta=fs::read_to_string(f.root.join("guest/counter.provenance.json")).expect("meta");
+    let closure=fs::read_to_string(active_file(&f,"counter.input-closure.json")).expect("closure");
+    let meta=fs::read_to_string(active_file(&f,"counter.provenance.json")).expect("meta");
     assert!(closure.contains("attolang.atto-xp.compiler-input-closure/1"));
     assert!(closure.contains("LOCAL_UNAUTHENTICATED_NOT_CERTIFIED"));
     assert!(closure.contains("vendor/attoxp/helper.atto"));
     assert!(meta.contains("\"sourceHashFormat\": \"atto-xp-source-graph-v3\""));
-    assert!(f.root.join("guest/counter.ll").exists());
+    assert!(active_file(&f,"counter.ll").exists());
 }
 #[test]
 fn compiler_transitive_vendor_mutation_denied_before_output() {
@@ -115,8 +124,7 @@ fn compiler_transitive_vendor_mutation_denied_before_output() {
         f.root.join("vendor/attoxp/helper.atto")).output().expect("axp");
     assert!(!r.status.success());
     assert!(err(&r).contains("closure changed during compilation"), "{}",err(&r));
-    assert!(!f.root.join("guest/counter.ll").exists());
-    assert!(!f.root.join("guest/counter.input-closure.json").exists());
+    assert!(!f.root.join("guest/counter.current").exists());
 }
 #[test]
 fn invalid_import_denied_before_fake_compiler_invoked() {
@@ -142,14 +150,14 @@ fn actual_cli_plan_rejects_mutated_vendor_dependency() {
 #[test]
 fn actual_cli_plan_denies_missing_or_replayed_sidecar() {
     let f=fixture(); compile(&f); commit(&f);
-    let path=f.root.join("guest/counter.input-closure.json");
+    let path=active_file(&f,"counter.input-closure.json");
     let saved=fs::read(&path).expect("sidecar");
     fs::remove_file(&path).expect("remove");
     assert!(!axp(&f,"plan").status().expect("axp").success());
     write(&path,b"{}\n");
     let invalid=axp(&f,"plan").output().expect("axp");
     assert!(!invalid.status.success());
-    assert!(err(&invalid).contains("differs from Git HEAD"), "{}",err(&invalid));
+    assert!(err(&invalid).contains("immutable generation digest or manifest mismatch"), "{}",err(&invalid));
     assert!(invalid.stdout.is_empty(), "no partial build plan on forged sidecar");
     write(&path,saved);
     assert!(axp(&f,"plan").status().expect("axp").success());
@@ -182,7 +190,7 @@ fn symlinked_generator_input_is_rejected_before_processing() {
 #[test]
 fn tampered_but_well_formed_closure_report_cannot_replace_committed_head_blob() {
     let f=fixture(); compile(&f); commit(&f);
-    let path=f.root.join("guest/counter.input-closure.json");
+    let path=active_file(&f,"counter.input-closure.json");
     let original=fs::read_to_string(&path).expect("sidecar");
     let poisoned=original.replace("LOCAL_UNAUTHENTICATED_NOT_CERTIFIED",
         "LOCAL_UNAUTHENTICATED_NOT_CERTIFIED_FORGED");
@@ -190,12 +198,12 @@ fn tampered_but_well_formed_closure_report_cannot_replace_committed_head_blob() 
     let denied=axp(&f,"plan").output().expect("axp");
     assert!(!denied.status.success());
     assert!(denied.stdout.is_empty());
-    assert!(err(&denied).contains("differs from Git HEAD"), "{}",err(&denied));
+    assert!(err(&denied).contains("immutable generation digest or manifest mismatch"), "{}",err(&denied));
 }
 #[test]
 fn symlinked_closure_sidecar_is_rejected_without_dereference() {
     let f=fixture(); compile(&f); commit(&f);
-    let path=f.root.join("guest/counter.input-closure.json");
+    let path=active_file(&f,"counter.input-closure.json");
     let target=f.root.join("external-report.json");
     fs::copy(&path,&target).expect("copy");
     fs::remove_file(&path).expect("remove");
@@ -203,7 +211,7 @@ fn symlinked_closure_sidecar_is_rejected_without_dereference() {
     let denied=axp(&f,"plan").output().expect("axp");
     assert!(!denied.status.success());
     assert!(denied.stdout.is_empty());
-    assert!(err(&denied).contains("non-regular or oversized compiler input closure sidecar"),
+    assert!(err(&denied).contains("unsafe generation file mode"),
         "{}",err(&denied));
 }
 
@@ -229,7 +237,7 @@ fn git_plumbing_override_denies_compile_before_compiler_execution() {
     assert!(!denied.status.success());
     assert!(err(&denied).contains("Git identity environment override"),"{}",err(&denied));
     assert!(!marker.exists());
-    assert!(!f.root.join("guest/counter.ll").exists());
+    assert!(!f.root.join("guest/counter.current").exists());
 }
 #[test]
 fn nested_checkout_path_cannot_claim_parent_git_toplevel() {
@@ -246,8 +254,9 @@ fn nested_checkout_path_cannot_claim_parent_git_toplevel() {
 #[test]
 fn committed_executable_bit_is_not_a_regular_git_source_blob() {
     let f=fixture(); compile(&f); commit(&f);
+    let ir_rel=active_file(&f,"counter.ll").strip_prefix(&f.root).unwrap().to_str().unwrap().to_string();
     let status=Command::new("git").arg("-C").arg(&f.root)
-        .args(["update-index","--chmod=+x","guest/counter.ll"])
+        .args(["update-index","--chmod=+x",&ir_rel])
         .status().expect("update-index");
     assert!(status.success());
     let done=Command::new("git").arg("-C").arg(&f.root)
@@ -262,7 +271,7 @@ fn committed_executable_bit_is_not_a_regular_git_source_blob() {
 #[test]
 fn existing_publication_barrier_denies_plan_and_recompilation() {
     let f=fixture(); compile(&f); commit(&f);
-    let ir=f.root.join("guest/counter.ll");
+    let ir=active_file(&f,"counter.ll");
     let original=fs::read(&ir).expect("original");
     write(&f.root.join("guest/counter.incomplete"),b"interrupted\n");
     let denied=axp(&f,"plan").output().expect("axp");
@@ -279,9 +288,7 @@ fn compiler_failure_does_not_publish_partial_artifacts() {
     let denied=axp(&f,"compile").env("AXP_FAIL_COMPILER","1")
         .output().expect("axp");
     assert!(!denied.status.success());
-    assert!(!f.root.join("guest/counter.ll").exists());
-    assert!(!f.root.join("guest/counter.provenance.json").exists());
-    assert!(!f.root.join("guest/counter.input-closure.json").exists());
+    assert!(!f.root.join("guest/counter.current").exists());
     assert!(!f.root.join("guest/counter.incomplete").exists());
 }
 #[test]
@@ -289,13 +296,16 @@ fn symlinked_guest_ir_destination_cannot_overwrite_external_sentinel() {
     let f=fixture();
     let sentinel=f.root.join("outside-ir");
     write(&sentinel,b"UNCHANGED");
-    fs::create_dir_all(f.root.join("guest")).expect("mkdir");
-    symlink(&sentinel,f.root.join("guest/counter.ll")).expect("symlink");
+    compile(&f);
+    let ir=active_file(&f,"counter.ll");
+    fs::remove_file(&ir).expect("remove generated IR");
+    symlink(&sentinel,&ir).expect("symlink immutable IR");
     let denied=axp(&f,"compile").output().expect("axp");
     assert!(!denied.status.success());
-    assert!(err(&denied).contains("unsafe artifact destination"),"{}",err(&denied));
+    assert!(err(&denied).contains("unsafe generation file mode"),"{}",err(&denied));
     assert_eq!(fs::read(sentinel).expect("sentinel"),b"UNCHANGED");
-    assert!(!f.root.join("guest/counter.incomplete").exists());
+    // Publishing failure keeps the durable marker: plan admission stays closed.
+    assert!(f.root.join("guest/counter.incomplete").exists());
 }
 
 #[test]
@@ -305,9 +315,7 @@ fn compiler_modifying_itself_during_execution_cannot_mint_provenance() {
         .output().expect("axp");
     assert!(!denied.status.success());
     assert!(err(&denied).contains("compiler binary or source HEAD changed"),"{}",err(&denied));
-    assert!(!f.root.join("guest/counter.ll").exists());
-    assert!(!f.root.join("guest/counter.provenance.json").exists());
-    assert!(!f.root.join("guest/counter.input-closure.json").exists());
+    assert!(!f.root.join("guest/counter.current").exists());
 }
 #[test]
 fn symlinked_output_root_is_rejected_before_artifact_publication() {
@@ -418,7 +426,7 @@ fn killed_parent_compiler_process_leaves_crash_gate_for_manual_recovery() {
 #[test]
 fn compiler_failure_before_publication_releases_lease_and_retains_old_generation() {
     let f=fixture(); compile(&f); commit(&f);
-    let ir=f.root.join("guest/counter.ll");
+    let ir=active_file(&f,"counter.ll");
     let before=fs::read(&ir).expect("previous committed IR");
     let denied=axp(&f,"compile").env("AXP_FAIL_COMPILER","1")
         .output().expect("failing compiler");
@@ -428,4 +436,125 @@ fn compiler_failure_before_publication_releases_lease_and_retains_old_generation
     assert_eq!(fs::read(&ir).unwrap(),before);
     let plan=axp(&f,"plan").output().expect("plan");
     assert!(plan.status.success(),"{}",err(&plan));
+}
+
+
+#[test]
+fn immutable_generation_manifest_and_pointer_are_committed_before_plan() {
+    let f=fixture(); compile(&f);
+    let pointer=fs::read_to_string(f.root.join("guest/counter.current")).expect("pointer");
+    assert!(pointer.starts_with("atto-xp-generation-v1\n"));
+    let manifest=fs::read_to_string(active_file(&f,"manifest.json")).expect("manifest");
+    assert!(manifest.contains("attolang.atto-xp.immutable-generation/1"));
+    assert!(manifest.contains("generationSha256"));
+    assert!(manifest.contains("irSha256"));
+    commit(&f);
+    let plan=axp(&f,"plan").output().expect("axp plan");
+    assert!(plan.status.success(),"{}",err(&plan));
+    assert!(String::from_utf8_lossy(&plan.stdout).contains("attolang.atto-xp.build-plan/1"));
+}
+
+#[test]
+fn successive_builds_switch_one_pointer_and_preserve_old_generation() {
+    let f=fixture();
+    compile(&f);
+    let original=active_file(&f,"counter.ll");
+    let original_bytes=fs::read(&original).unwrap();
+    let original_meta=active_file(&f,"counter.provenance.json");
+    let original_manifest=active_file(&f,"manifest.json");
+    write(&f.root.join("vendor/attoxp/helper.atto"),
+        b"define module helper as\n// changed vendor dependency\nend\n");
+    compile(&f);
+    let current=active_file(&f,"counter.ll");
+    assert_ne!(current,original,"transitive source change must change generation");
+    assert_eq!(fs::read(&original).unwrap(),original_bytes);
+    assert!(original_meta.exists());
+    assert!(original_manifest.exists());
+    assert!(current.exists());
+    commit(&f);
+    let accepted=axp(&f,"plan").output().unwrap();
+    assert!(accepted.status.success(),"{}",err(&accepted));
+}
+
+#[test]
+fn missing_pointer_after_migration_cannot_reopen_legacy_build_plan() {
+    let f=fixture(); compile(&f); commit(&f);
+    let pointer=f.root.join("guest/counter.current");
+    let original=fs::read(&pointer).unwrap();
+    fs::remove_file(&pointer).unwrap();
+    let denied=axp(&f,"plan").output().unwrap();
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+    assert!(err(&denied).contains("legacy downgrade denied"),"{}",err(&denied));
+    write(&pointer,&original);
+    let recovered=axp(&f,"plan").output().unwrap();
+    assert!(recovered.status.success(),"{}",err(&recovered));
+}
+#[test]
+fn modified_generation_manifest_or_pointer_never_mints_plan() {
+    let f=fixture(); compile(&f); commit(&f);
+    let pointer=f.root.join("guest/counter.current");
+    let original=fs::read(&pointer).unwrap();
+    write(&pointer,b"atto-xp-generation-v1\n0000000000000000000000000000000000000000000000000000000000000000\n");
+    let denied=axp(&f,"plan").output().unwrap();
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+    write(&pointer,&original);
+    let manifest=active_file(&f,"manifest.json");
+    write(&manifest,b"{}\n");
+    let denied=axp(&f,"plan").output().unwrap();
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+    assert!(err(&denied).contains("digest or manifest mismatch"),"{}",err(&denied));
+}
+#[test]
+fn platform_build_receives_selected_generation_not_stale_flat_ll() {
+    let f=fixture(); compile(&f); commit(&f);
+    let script=f.root.join("atto-xp-desktop/scripts/build-unix.sh");
+    write(&script, b"#!/bin/sh\nset -eu\nprintf '%s' \"$AXP_GUEST_LL\" > \"$AXP_TEST_CAPTURE\"\ntest -s \"$AXP_GUEST_LL\"\n");
+    let capture=f.root.join("platform-selected-guest");
+    let output=Command::new(env!("CARGO_BIN_EXE_axp"))
+        .args(["build","--target","linux","--app"])
+        .arg(f.root.join("apps/counter"))
+        .args(["--workspace"]).arg(&f.root)
+        .env_remove("ATTOXP_COMPILER").env("AXP_TEST_CAPTURE",&capture)
+        .output().expect("axp platform smoke");
+    assert!(output.status.success(),"{}",err(&output));
+    let resolved=fs::read_to_string(capture).unwrap();
+    assert_eq!(fs::canonicalize(&resolved).unwrap(),
+        fs::canonicalize(active_file(&f,"counter.ll")).unwrap());
+}
+
+
+#[test]
+fn uncommitted_generation_pointer_cannot_claim_git_head_in_plan() {
+    let f=fixture(); compile(&f);
+    let uncommitted=axp(&f,"plan").output().expect("plan");
+    assert!(!uncommitted.status.success());
+    assert!(uncommitted.stdout.is_empty());
+    commit(&f);
+    let committed=axp(&f,"plan").output().expect("plan after commit");
+    assert!(committed.status.success(),"{}",err(&committed));
+}
+
+#[test]
+fn legacy_platform_handoff_rejects_ir_symlink_to_external_file() {
+    let f=fixture();
+    let sentinel=f.root.join("external-ir");
+    write(&sentinel,b"define i64 @axp_guest_init() { ret i64 0 }\n");
+    let old=f.root.join("guest/counter.ll");
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    symlink(&sentinel,&old).unwrap();
+    let script=f.root.join("atto-xp-desktop/scripts/build-unix.sh");
+    let invoked=f.root.join("script-was-invoked");
+    write(&script,b"#!/bin/sh\nprintf invoked > \"$AXP_TEST_CAPTURE\"\n");
+    let result=Command::new(env!("CARGO_BIN_EXE_axp"))
+        .args(["build","--target","linux","--app"])
+        .arg(f.root.join("apps/counter"))
+        .arg("--workspace").arg(&f.root)
+        .env_remove("ATTOXP_COMPILER").env("AXP_TEST_CAPTURE",&invoked)
+        .output().expect("platform attempt");
+    assert!(!result.status.success());
+    assert!(err(&result).contains("ordinary, non-symlink file"),"{}",err(&result));
+    assert!(!invoked.exists(),"platform script received unverified symlinked IR");
 }
