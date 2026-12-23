@@ -9,6 +9,7 @@ mod provenance_policy;
 use std::collections::HashSet;
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -136,22 +137,42 @@ fn gen_strings(input: &Path, output: &Path) -> Res {
     write(output, strings::generate(&entries).as_bytes())
 }
 
+/// Fail closed before unbounded recursive filesystem discovery can
+/// exhaust the CLI stack or allocate an arbitrarily large source manifest.
+const MAX_SOURCE_DISCOVERY_ENTRIES: usize = 4096;
+const MAX_SOURCE_DIRECTORY_DEPTH: usize = 64;
+
 /// Every `.atto` the guest could have been built from, sorted for a stable digest.
 fn atto_files(dir: &Path, out: &mut Vec<PathBuf>) -> Res {
-    let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path();
-        let kind = entry.file_type().map_err(|e| e.to_string())?;
-        if kind.is_symlink() {
-            return Err(format!("symlink in AttoLang source tree: {}", path.display()));
+    fn visit(dir: &Path, out: &mut Vec<PathBuf>, depth: usize, visited: &mut usize) -> Res {
+        if depth > MAX_SOURCE_DIRECTORY_DEPTH {
+            return Err("AttoLang directory nesting exceeds source limit".into());
         }
-        if kind.is_dir() {
-            atto_files(&path, out)?;
-        } else if kind.is_file() && path.extension().is_some_and(|x| x == "atto") {
-            out.push(path);
+        let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for entry in entries {
+            *visited += 1;
+            if *visited > MAX_SOURCE_DISCOVERY_ENTRIES {
+                return Err("AttoLang source discovery exceeds entry limit".into());
+            }
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if kind.is_symlink() {
+                return Err(format!("symlink in AttoLang source tree: {}", path.display()));
+            }
+            if kind.is_dir() {
+                visit(&path, out, depth + 1, visited)?;
+            } else if kind.is_file() && path.extension().is_some_and(|x| x == "atto") {
+                if out.len() >= PLAN_MAX_SOURCE_FILES {
+                    return Err("AttoLang source count exceeds limit".into());
+                }
+                out.push(path);
+            }
         }
+        Ok(())
     }
+    let mut visited = 0;
+    visit(dir, out, 0, &mut visited)?;
     out.sort();
     Ok(())
 }
@@ -536,16 +557,83 @@ fn verified_git_path(repo: &Path, path: &Path) -> Result<String, String> {
     }
     Ok(rel)
 }
-fn require_head_blob(repo: &Path, path: &Path, pinned_head: &str) -> Res {
+const PLAN_MAX_SOURCE_FILES: usize = 1024;
+const PLAN_MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
+const PLAN_MAX_SOURCE_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+const PLAN_MAX_PROVENANCE_BYTES: u64 = 4096;
+const PLAN_MAX_IR_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Return exactly one bounded byte snapshot after comparing it to the
+/// immutable Git object for the pinned HEAD. Callers MUST hash/parse only
+/// these bytes, never reopen the worktree path after verification.
+fn pinned_worktree_bytes(
+    repo: &Path, path: &Path, pinned_head: &str, max_bytes: u64
+) -> Res<Vec<u8>> {
     let rel = verified_git_path(repo, path)?;
-    let expected = capture(Command::new("git").arg("-C").arg(repo)
-         .arg("rev-parse").arg(format!("{pinned_head}:{rel}")))?;
-    let actual = capture(Command::new("git").arg("-C").arg(repo)
-        .arg("hash-object").arg("--").arg(path))?;
-    if expected.trim() != actual.trim() {
-        return Err(format!("working file differs from Git HEAD blob: {rel}"));
+    // Reject symlink blobs in the pinned Git tree, even if the working copy
+    // was replaced with a regular file containing identical link text.
+    let tree_entry = capture(Command::new("git").arg("-C").arg(repo)
+        .arg("ls-tree").arg(pinned_head).arg("--").arg(&rel))?;
+    let (header, listed) = tree_entry.trim_end_matches('\n')
+        .split_once('\t').ok_or("missing or malformed Git tree entry")?;
+    if listed != rel ||
+       !(header.starts_with("100644 blob ") || header.starts_with("100755 blob ")) {
+        return Err(format!("Git HEAD path is not an ordinary blob: {rel}"));
     }
-    Ok(())
+    // Check the immutable blob size BEFORE loading it into memory. An
+    // attacker-controlled tracked file must never cause unbounded allocation.
+    let object_size = capture(Command::new("git").arg("-C").arg(repo)
+        .arg("cat-file").arg("-s").arg(format!("{pinned_head}:{rel}")))?;
+    let expected_size: u64 = object_size.trim().parse()
+        .map_err(|_| format!("invalid Git object size: {rel}"))?;
+    if expected_size > max_bytes {
+        return Err(format!("pinned Git blob exceeds plan byte budget: {rel}"));
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err(format!("not an ordinary worktree file: {rel}"));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!("worktree file exceeds plan byte budget: {rel}"));
+    }
+    // Bound even a concurrent file expansion after metadata inspection.
+    // Verify the OPEN descriptor is a regular file before reading its bytes.
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW prevents a final-component symlink swap after lstat;
+        // O_NONBLOCK prevents a swapped-in FIFO from hanging at open().
+        // Linux constants are stable across supported Linux architectures.
+        const O_NOFOLLOW: i32 = 0o400000;
+        const O_NONBLOCK: i32 = 0o4000;
+        options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err(format!("opened path is not a regular file: {rel}"));
+    }
+    let mut snapshot = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut snapshot)
+        .map_err(|e| format!("failed bounded read {rel}: {e}"))?;
+    if snapshot.len() as u64 != expected_size {
+        return Err(format!("worktree file length differs from Git HEAD: {rel}"));
+    }
+    // Git blob data is binary. Do not use lossy UTF-8 conversion or the
+    // process exit status alone as the byte comparison. The immutable Git
+    // blob has already been checked against the declared byte budget.
+    let object = Command::new("git").arg("-C").arg(repo)
+        .arg("cat-file").arg("blob").arg(format!("{pinned_head}:{rel}"))
+        .output().map_err(|e| e.to_string())?;
+    if !object.status.success() {
+        return Err(format!("missing Git HEAD blob {rel}: {}",
+            String::from_utf8_lossy(&object.stderr).trim()));
+    }
+    if snapshot != object.stdout {
+        return Err(format!("worktree file differs from Git HEAD blob: {rel}"));
+    }
+    Ok(snapshot)
 }
 
 fn plan(opts: &Opts) -> Res {
@@ -582,9 +670,14 @@ fn plan(opts: &Opts) -> Res {
     if !provenance_meta.file_type().is_file() || provenance_meta.len() > 4096 {
         return Err("non-regular or oversized provenance file".into());
     }
-    let provenance = read_text(&provenance_path)?;
+    let provenance = String::from_utf8(
+        pinned_worktree_bytes(repo, &provenance_path, &commit, PLAN_MAX_PROVENANCE_BYTES)?)
+        .map_err(|e| format!("invalid provenance UTF-8: {e}"))?;
     let mut sources = Vec::new();
     atto_files(&app, &mut sources)?;
+    if sources.len() > PLAN_MAX_SOURCE_FILES {
+        return Err("too many AttoLang sources in build plan".into());
+    }
     let app_rel = verified_git_path(repo, &app)?;
     let tree_list = capture(Command::new("git").arg("-C").arg(repo)
         .args(["ls-tree", "-r", "--name-only"]).arg(&commit)
@@ -597,16 +690,24 @@ fn plan(opts: &Opts) -> Res {
     if tracked_sources != actual_sources || actual_sources.is_empty() {
         return Err("local AttoLang source-set differs from claimed Git tree".into());
     }
-    for source in &sources { require_head_blob(repo, source, &commit)?; }
-    let current_source_hash = source_manifest::digest_files(&app, &sources)?;
+    let mut pinned_sources = Vec::new();
+    let mut remaining = PLAN_MAX_SOURCE_TOTAL_BYTES;
+    for source in &sources {
+        let rel = source.strip_prefix(&app).map_err(|e| e.to_string())?;
+        let rel = rel.to_str().ok_or("non-UTF8 source path")?.replace('\\', "/");
+        let bytes = pinned_worktree_bytes(
+            repo, source, &commit, PLAN_MAX_SOURCE_BYTES.min(remaining))?;
+        remaining -= bytes.len() as u64;
+        pinned_sources.push((rel, bytes));
+    }
+    let current_source_hash = source_manifest::digest_entries(&pinned_sources)?;
     let ir_path = guest_dir.join(format!("{name}.ll"));
     let ir_meta = fs::symlink_metadata(&ir_path).map_err(|e| e.to_string())?;
     if !ir_meta.file_type().is_file() || ir_meta.len() > 64 * 1024 * 1024 {
         return Err("non-regular or oversized guest IR".into());
     }
-    require_head_blob(repo, &provenance_path, &commit)?;
-    require_head_blob(repo, &ir_path, &commit)?;
-    let current_ir_hash = sha256::hex(&read(&ir_path)?);
+    let current_ir_hash = sha256::hex(
+        &pinned_worktree_bytes(repo, &ir_path, &commit, PLAN_MAX_IR_BYTES)?);
     // No legacy /1, ambiguous free-text substring extraction, or forged hashes.
     // This remains a local build plan: a matching hash does NOT authenticate
     // the claimed compiler binary/source commit or certify guest execution.

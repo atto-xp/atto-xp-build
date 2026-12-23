@@ -232,3 +232,133 @@ fn committed_file_deleted_from_worktree_cannot_be_ignored() {
     assert!(!result.status.success());
     assert!(result.stdout.is_empty());
 }
+
+#[test]
+fn concurrent_worktree_mutations_never_emit_forged_plan() {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::thread;
+
+    let s = Sandbox::new();
+    let trusted_provenance = bound_v2(&s);
+    s.write(&trusted_provenance);
+    let trusted_source_digest = digest_local_test_source(&s);
+    let source = s.root.join("apps/counter/main.atto");
+    let ir = s.root.join("guest/counter.ll");
+    let original_source = fs::read(&source).unwrap();
+    let original_ir = fs::read(&ir).unwrap();
+    let running = Arc::new(AtomicBool::new(true));
+    let thread_running = Arc::clone(&running);
+    let swapper = thread::spawn(move || {
+        while thread_running.load(Ordering::Relaxed) {
+            fs::write(&source, b"pub fnc forged(): int { return 999; }\n").unwrap();
+            fs::write(&ir, b"define i64 @axp_guest_init() { ret i64 999 }\n").unwrap();
+            thread::yield_now();
+            fs::write(&source, &original_source).unwrap();
+            fs::write(&ir, &original_ir).unwrap();
+        }
+        fs::write(&source, &original_source).unwrap();
+        fs::write(&ir, &original_ir).unwrap();
+    });
+    // A passing plan can only contain the immutable Git-verified source
+    // digest. A partial or inconsistent read must fail without JSON output.
+    for _ in 0..32 {
+        let output = s.plan();
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains(&format!(
+                r#""fixtureSha256":"{trusted_source_digest}""#
+            )), "non-HEAD source bytes were promoted: {stdout}");
+        } else {
+            assert!(output.stdout.is_empty(), "failure emitted partial plan JSON");
+        }
+    }
+    running.store(false, Ordering::Relaxed);
+    swapper.join().unwrap();
+    let restored = s.plan();
+    assert!(restored.status.success(), "restored HEAD bytes should pass: {}",
+            String::from_utf8_lossy(&restored.stderr));
+}
+
+#[cfg(unix)]
+#[test]
+fn pinned_git_symlink_blob_cannot_be_laundered_as_regular_ir() {
+    use std::os::unix::fs::symlink;
+    let s = Sandbox::new();
+    let source_digest = digest_local_test_source(&s);
+    let ir = s.root.join("guest/counter.ll");
+    let link_text = "forged-ir-target";
+    fs::remove_file(&ir).unwrap();
+    symlink(link_text, &ir).unwrap();
+    // The provenance and Git object can agree on identical link-target bytes.
+    // A regular worktree file replacing a symlink Git blob must still be denied.
+    let ir_hash = sha256::hex(link_text.as_bytes());
+    let provenance = canonical_v2()
+        .replace(&format!(r#""sourceSha256": "{H64}""#),
+                 &format!(r#""sourceSha256": "{source_digest}""#))
+        .replace(&format!(r#""irSha256": "{H64}""#),
+                 &format!(r#""irSha256": "{ir_hash}""#));
+    s.write(&provenance);
+    fs::remove_file(&ir).unwrap();
+    fs::write(&ir, link_text.as_bytes()).unwrap();
+    let output = s.plan();
+    assert!(!output.status.success(),
+            "committed Git symlink blob was laundered into a regular IR file");
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn oversized_committed_source_is_rejected_before_blob_allocation() {
+    let s = Sandbox::new();
+    let source = s.root.join("apps/counter/main.atto");
+    fs::write(&source, vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
+    s.write(&bound_v2(&s));
+    let output = s.plan();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("pinned Git blob exceeds plan byte budget"));
+}
+
+#[test]
+fn oversized_mutated_worktree_source_is_rejected_without_output() {
+    let s = Sandbox::new();
+    s.write(&bound_v2(&s));
+    fs::write(s.root.join("apps/counter/main.atto"),
+              vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
+    let output = s.plan();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("worktree file exceeds plan byte budget"));
+}
+
+#[test]
+fn nested_source_directories_are_bounded_before_recursion() {
+    let s = Sandbox::new();
+    s.write(&bound_v2(&s));
+    let mut current = s.root.join("apps/counter");
+    for _ in 0..66 {
+        current = current.join("nest");
+        fs::create_dir(&current).unwrap();
+    }
+    let output = s.plan();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("directory nesting exceeds source limit"));
+}
+
+#[test]
+fn excessive_source_file_count_is_rejected_during_discovery() {
+    let s = Sandbox::new();
+    s.write(&bound_v2(&s));
+    let root = s.root.join("apps/counter");
+    for index in 0..1024 {
+        fs::write(root.join(format!("extra_{index}.atto")), b"").unwrap();
+    }
+    let output = s.plan();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("source count exceeds limit"));
+}
