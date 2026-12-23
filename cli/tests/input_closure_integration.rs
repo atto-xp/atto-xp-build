@@ -38,8 +38,13 @@ fn fixture() -> Fixture {
     script.push_str("if [ -n \"$AXP_CALLED_MARKER\" ]; then printf called > \"$AXP_CALLED_MARKER\"; fi\n");
     script.push_str("if [ -n \"$AXP_MUTATE_VENDOR\" ]; then printf '\\n// changed\\n' >> \"$AXP_MUTATE_VENDOR\"; fi\n");
     script.push_str("cat <<'IR'\n");
-    for name in EXPORTS {
-        script.push_str(&format!("define i64 @{name}() {{\n  ret i64 0\n}}\n"));
+    const ARITIES: [usize; 10] = [0, 0, 0, 2, 1, 2, 2, 2, 2, 3];
+    for (name, arity) in EXPORTS.iter().zip(ARITIES.iter()) {
+        let params: Vec<String> = (0..*arity).map(|i| format!("i64 %arg{i}")).collect();
+        script.push_str(&format!(
+            "define i64 @{name}({}) {{\n  ret i64 0\n}}\n",
+            params.join(", ")
+        ));
     }
     script.push_str("IR\n");
     write(&compiler, script.as_bytes());
@@ -95,7 +100,7 @@ fn actual_cli_compile_writes_distinct_local_closure_and_v2_provenance() {
     assert!(closure.contains("attolang.atto-xp.compiler-input-closure/1"));
     assert!(closure.contains("LOCAL_UNAUTHENTICATED_NOT_CERTIFIED"));
     assert!(closure.contains("vendor/attoxp/helper.atto"));
-    assert!(meta.contains("\"sourceHashFormat\": \"atto-xp-source-set-v2\""));
+    assert!(meta.contains("\"sourceHashFormat\": \"atto-xp-source-graph-v3\""));
     assert!(f.root.join("guest/counter.ll").exists());
 }
 #[test]

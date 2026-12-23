@@ -32,7 +32,8 @@ fn hex(value: &str, length: usize) -> bool {
 pub fn inspect(
     raw: &str,
     expected_app: &str,
-    computed_source_sha256: &str,
+    computed_v2_source_sha256: &str,
+    computed_v3_source_sha256: &str,
     computed_ir_sha256: &str,
 ) -> Result<ProvenanceV2, String> {
     if raw.is_empty() || raw.len() > 4096 || raw.bytes().any(|b| b == b'\r' || b == 0) {
@@ -50,8 +51,16 @@ pub fn inspect(
     let hash_format = field(lines[6], "sourceHashFormat", true)?;
     let source = field(lines[7], "sourceSha256", true)?;
     let ir = field(lines[8], "irSha256", false)?;
-    if schema != "attolang.atto-xp.guest-provenance/2" ||
-       hash_format != "atto-xp-source-set-v2" || backend != "llvm" {
+    let computed_source_sha256 = if schema == "attolang.atto-xp.guest-provenance/2" &&
+        hash_format == "atto-xp-source-set-v2" {
+        computed_v2_source_sha256
+    } else if schema == "attolang.atto-xp.guest-provenance/3" &&
+        hash_format == "atto-xp-source-graph-v3" {
+        computed_v3_source_sha256
+    } else {
+        return Err("legacy, unreviewed or ambiguous provenance version".into());
+    };
+    if backend != "llvm" {
         return Err("legacy, unreviewed or ambiguous provenance version".into());
     }
     if app.len() > 128 || !app.bytes().all(|b|
@@ -86,10 +95,21 @@ mod tests {
 
     #[test]
     fn canonical_v2_plan_inputs_remain_review_required() {
-        let result = inspect(&valid(), "counter", HASH, IR).unwrap();
+        let result = inspect(&valid(), "counter", HASH, HASH, IR).unwrap();
         assert_eq!(result.source_sha256, HASH);
         assert_eq!(result.compiler_source_commit, COMMIT);
         assert_eq!(result.compiler_binary_sha256, HASH);
+    }
+
+    #[test]
+    fn canonical_v3_plan_inputs_are_accepted_with_v3_digest() {
+        let v3 = valid()
+            .replace("guest-provenance/2", "guest-provenance/3")
+            .replace("atto-xp-source-set-v2", "atto-xp-source-graph-v3");
+        let result = inspect(&v3, "counter", IR, HASH, IR).unwrap();
+        assert_eq!(result.source_sha256, HASH);
+        // A v3 record must not verify against the v2 digest.
+        assert!(inspect(&v3, "counter", HASH, IR, IR).is_err());
     }
 
     #[test]
@@ -100,7 +120,7 @@ mod tests {
             valid().replace("sourceHashFormat", "sourceSha256"),
             valid().replace("sourceSha256", "unexpectedField"),
         ] {
-            assert!(inspect(&old, "counter", HASH, IR).is_err());
+            assert!(inspect(&old, "counter", HASH, HASH, IR).is_err());
         }
     }
 
@@ -119,14 +139,14 @@ mod tests {
             original.replace("aaaaaaaa", "AAAAAAAA"),
             original.replace("bbbbbbbb", "BBBBBBBB"),
         ] {
-            assert!(inspect(&forged, "counter", HASH, IR).is_err(), "forgery was admitted: {forged}");
+            assert!(inspect(&forged, "counter", HASH, HASH, IR).is_err(), "forgery was admitted: {forged}");
         }
     }
 
     #[test]
     fn mismatched_local_source_and_ir_digests_are_denied() {
-        assert!(inspect(&valid(), "counter", IR, IR).is_err());
-        assert!(inspect(&valid(), "counter", HASH, HASH).is_err());
-        assert!(inspect(&valid(), "navigation", HASH, IR).is_err());
+        assert!(inspect(&valid(), "counter", IR, IR, IR).is_err());
+        assert!(inspect(&valid(), "counter", HASH, HASH, HASH).is_err());
+        assert!(inspect(&valid(), "navigation", HASH, HASH, IR).is_err());
     }
 }
