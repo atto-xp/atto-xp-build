@@ -10,7 +10,7 @@ use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 use crate::sha256;
 
-type Res<T> = Result<T, String>;
+type Res<T = ()> = Result<T, String>;
 const PREFIX: &str = "atto-xp-generation-v1\n";
 const MAX_IR: usize = 64 * 1024 * 1024;
 const MAX_META: usize = 4096;

@@ -7,6 +7,7 @@ mod secure_reads;
 mod input_closure;
 mod provenance_policy;
 mod artifact_publish;
+mod generation_store;
 
 use std::collections::HashSet;
 
@@ -341,9 +342,10 @@ fn compile(opts: &Opts) -> Res {
     // partial rename, compiler failure, or process crash. The sidecar is a
     // separate file; never redefine the provenance format as if it included
     // vendor imports. A lexical inventory is NOT authenticated provenance.
-    build_lease.publish(ir.as_bytes(),
+    let generation = build_lease.publish_generation(ir.as_bytes(),
         provenance.as_bytes(), closure_after.as_bytes())?;
-    println!("axp: compiled {name} -> {}", out_dir.join(format!("{name}.ll")).display());
+    println!("axp: compiled {name} -> {} (generation {})",
+        generation.ir.display(), generation.id);
     Ok(())
 }
 
@@ -516,7 +518,6 @@ fn drive(opts: &Opts, action: Action) -> Res {
         return Err(format!("{} not found; check --workspace", script.display()));
     }
     let out = app.join(".axp");
-    let mut guest = out.join(format!("{name}.ll"));
     if has_compiler {
         let mut flags = vec![("out".to_string(), out.to_string_lossy().into_owned())];
         for key in ["compiler", "compiler-sha256", "compiler-source-head"] {
@@ -525,13 +526,34 @@ fn drive(opts: &Opts, action: Action) -> Res {
             }
         }
         compile(&Opts { positional: vec![app.to_string_lossy().into_owned()], flags })?;
-    } else if !guest.exists() {
-        let committed = app
-            .parent()
-            .and_then(Path::parent)
-            .map(|repo| repo.join("guest").join(format!("{name}.ll")))
-            .filter(|p| p.exists());
-        guest = committed.ok_or("no ATTOXP_COMPILER set and no compiled guest found")?;
+    }
+    let mut guest = if out.exists() {
+        generation_store::selected(&out, &name)?.map(|g| g.ir)
+    } else {
+        None
+    };
+    if guest.is_none() && !has_compiler {
+        let repo_guest = app.parent().and_then(Path::parent)
+            .ok_or("cannot resolve the application's repository")?.join("guest");
+        if repo_guest.exists() {
+            guest = generation_store::selected(&repo_guest, &name)?.map(|g| g.ir);
+            // The old committed layout is a separate strict legacy fallback;
+            // a migrated store with a missing pointer is denied by selected().
+            if guest.is_none() {
+                let old = repo_guest.join(format!("{name}.ll"));
+                if old.exists() { guest = Some(old); }
+            }
+        }
+        if guest.is_none() {
+            let old = out.join(format!("{name}.ll"));
+            if old.exists() { guest = Some(old); }
+        }
+    }
+    let guest = guest.ok_or("no valid immutable or legacy guest found")?;
+    let guest_mode = fs::symlink_metadata(&guest)
+        .map_err(|e| format!("cannot inspect selected guest IR: {e}"))?;
+    if !guest_mode.file_type().is_file() {
+        return Err("selected guest IR must be an ordinary, non-symlink file".into());
     }
     let mut cmd = if target == "windows" {
         let mut c = Command::new("pwsh");
@@ -828,7 +850,16 @@ fn plan(opts: &Opts) -> Res {
     if !guest_meta.file_type().is_dir() {
         return Err("guest artifact directory is not an ordinary directory".into());
     }
-    let provenance_path = guest_dir.join(format!("{name}.provenance.json"));
+    // Only a selected immutable generation is authoritative for migrated
+    // apps. A missing pointer cannot downgrade to the legacy committed layout.
+    let active = generation_store::selected(&guest_dir, &name)?;
+    if let Some(generation) = &active {
+        let _ = pinned_worktree_bytes(repo, &generation.pointer, &commit, PLAN_MAX_SOURCE_BYTES)?;
+        let _ = pinned_worktree_bytes(repo, &generation.manifest, &commit, PLAN_MAX_SOURCE_BYTES)?;
+    }
+    let provenance_path = active.as_ref().map_or_else(
+        || guest_dir.join(format!("{name}.provenance.json")),
+        |generation| generation.provenance.clone());
     let provenance_meta = fs::symlink_metadata(&provenance_path).map_err(|e| e.to_string())?;
     if !provenance_meta.file_type().is_file() || provenance_meta.len() > 4096 {
         return Err("non-regular or oversized provenance file".into());
@@ -837,7 +868,9 @@ fn plan(opts: &Opts) -> Res {
     // The recorded sidecar must be the pinned Git HEAD blob, not a live
     // worktree file. This is only a local integrity prerequisite, not a
     // signed release gate.
-    let sidecar_path = guest_dir.join(format!("{name}.input-closure.json"));
+    let sidecar_path = active.as_ref().map_or_else(
+        || guest_dir.join(format!("{name}.input-closure.json")),
+        |generation| generation.closure.clone());
     let sidecar_meta = fs::symlink_metadata(&sidecar_path).map_err(|e| e.to_string())?;
     if !sidecar_meta.file_type().is_file() || sidecar_meta.len() > PLAN_MAX_SOURCE_BYTES {
         return Err("non-regular or oversized compiler input closure sidecar".into());
@@ -896,7 +929,9 @@ fn plan(opts: &Opts) -> Res {
         closure_sources.push((rel, bytes));
     }
     let current_v3_hash = source_manifest::digest_entries_tagged(&closure_sources, source_manifest::SOURCE_GRAPH_V3_TAG)?;
-    let ir_path = guest_dir.join(format!("{name}.ll"));
+    let ir_path = active.as_ref().map_or_else(
+        || guest_dir.join(format!("{name}.ll")),
+        |generation| generation.ir.clone());
     let ir_meta = fs::symlink_metadata(&ir_path).map_err(|e| e.to_string())?;
     if !ir_meta.file_type().is_file() || ir_meta.len() > 64 * 1024 * 1024 {
         return Err("non-regular or oversized guest IR".into());
@@ -911,6 +946,13 @@ fn plan(opts: &Opts) -> Res {
     // Revalidate the transaction gate immediately before plan emission. This
     // narrows (but does not eliminate) uncontrolled filesystem races.
     artifact_publish::require_complete(&guest_dir, &name)?;
+    if let Some(generation) = &active {
+        let current = generation_store::selected(&guest_dir, &name)?
+            .ok_or("active immutable generation disappeared")?;
+        if current.id != generation.id {
+            return Err("immutable generation selection changed during plan verification".into());
+        }
+    }
     println!(
         "{{\"schema\":\"attolang.atto-xp.build-plan/1\",\"target\":\"{target}\",\"abi\":{{\"major\":1,\"minor\":0}},\"source\":{{\"entry\":\"apps/{name}/main.atto\",\"commit\":\"{commit}\",\"tree\":\"{}\",\"fixtureSha256\":\"{}\"}},\"compiler\":{{\"backend\":\"llvm\",\"sourceCommit\":\"{}\",\"binarySha256\":\"{}\"}},\"delivery\":{{\"kind\":\"bundled-aot\",\"downloadedExecutableCode\":false,\"signatureRequired\":true}},\"permissions\":{{\"network\":false,\"camera\":false,\"location\":false}}}}",
         tree.trim(),
