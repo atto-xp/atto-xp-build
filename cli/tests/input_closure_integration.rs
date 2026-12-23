@@ -365,6 +365,9 @@ fn in_flight_compile_lease_blocks_second_compiler_and_build_plan() {
     let finished=first.wait().expect("first axp wait");
     assert!(finished.success(),"first compilation failed: {finished}");
     assert!(!f.root.join("guest/counter.incomplete").exists());
+    // The in-flight compile legitimately re-mints provenance against the
+    // post-commit HEAD; plan pins artifacts to HEAD, so commit them first.
+    commit(&f);
     let after=axp(&f,"plan").output().expect("plan after first compiler");
     assert!(after.status.success(),"{}",err(&after));
 }
