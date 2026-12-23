@@ -6,6 +6,7 @@ mod source_manifest;
 mod secure_reads;
 mod input_closure;
 mod provenance_policy;
+mod artifact_publish;
 
 use std::collections::HashSet;
 
@@ -140,7 +141,7 @@ fn git_dirty(dir: &Path) -> bool {
         .arg(dir)
         .args(["status", "--porcelain"])
         .output()
-        .map(|o| !o.stdout.is_empty())
+        .map(|o| !o.status.success() || !o.stdout.is_empty())
         .unwrap_or(true)
 }
 
@@ -237,6 +238,7 @@ fn check_guest_ir(ir: &str) -> Res {
 }
 
 fn compile(opts: &Opts) -> Res {
+    reject_git_identity_overrides()?;
     opts.only(&["out", "compiler", "compiler-sha256", "compiler-source-head"])?;
     let app = PathBuf::from(opts.positional.first().ok_or("usage: axp compile <app-dir> --out <dir>")?);
     let out_dir = PathBuf::from(opts.need("out")?);
@@ -282,7 +284,9 @@ fn compile(opts: &Opts) -> Res {
         // Prevent a generated-string symlink from writing outside the app
         // before the transitive compiler-input closure runs.
         input_closure::admit_generator(&app)?;
-        gen_strings(&strings_src, &app.join("strings.atto"))?;
+        let entries = strings::parse(&read_text(&strings_src)?)?;
+        artifact_publish::replace_generated(
+            &app.join("strings.atto"), strings::generate(&entries).as_bytes())?;
     }
     // Bind the exact recursive .atto source graph before any compilation.
     // The app convention is <workspace>/apps/<app>; imported vendored modules
@@ -317,8 +321,9 @@ fn compile(opts: &Opts) -> Res {
     if source_snapshot()? != source_sha256 {
         return Err("AttoLang source/import graph changed during compilation".into());
     }
-    if sha256::hex(&read(&compiler)?) != observed_binary_sha256 {
-        return Err("compiler bytes changed during compilation".into());
+    if git_head(compiler_dir).as_deref() != source_head.as_deref() ||
+        sha256::hex(&read(&compiler)?) != observed_binary_sha256 {
+        return Err("compiler binary or source HEAD changed during compilation".into());
     }
     let provenance = format!(
         "{{\n  \"schema\": \"attolang.atto-xp.guest-provenance/3\",\n  \"app\": \"{}\",\n  \"compilerBackend\": \"llvm\",\n  \"compilerSourceCommit\": \"{}\",\n  \"compilerBinarySha256\": \"{}\",\n  \"sourceHashFormat\": \"atto-xp-source-graph-v3\",\n  \"sourceSha256\": \"{}\",\n  \"irSha256\": \"{}\"\n}}\n",
@@ -328,12 +333,13 @@ fn compile(opts: &Opts) -> Res {
         source_sha256,
         sha256::hex(ir.as_bytes()),
     );
-    write(&out_dir.join(format!("{name}.ll")), ir.as_bytes())?;
-    write(&out_dir.join(format!("{name}.provenance.json")), provenance.as_bytes())?;
-    // Separate sidecar; never redefine the provenance format as if it
-    // included vendor imports. A lexical inventory is NOT authenticated
-    // compiler provenance.
-    write(&out_dir.join(format!("{name}.input-closure.json")), closure_after.as_bytes())?;
+    // No output is touched until the IR, source inventory and provenance are
+    // all validated. The durable .incomplete marker blocks build plans across
+    // partial rename, compiler failure, or process crash. The sidecar is a
+    // separate file; never redefine the provenance format as if it included
+    // vendor imports. A lexical inventory is NOT authenticated provenance.
+    artifact_publish::publish(&out_dir, &name, ir.as_bytes(),
+        provenance.as_bytes(), closure_after.as_bytes())?;
     println!("axp: compiled {name} -> {}", out_dir.join(format!("{name}.ll")).display());
     Ok(())
 }
@@ -675,6 +681,32 @@ fn new_app(opts: &Opts) -> Res {
 
 /// Bind a local source/artifact byte stream to the named HEAD tree blob,
 /// not merely to a Git commit printed beside mutable working-copy files.
+/// Ambient Git plumbing variables can redirect HEAD, index and config to a
+/// different checkout while the caller prints a plausible commit identity.
+fn reject_git_identity_overrides() -> Res {
+    if let Some((name, _)) = std::env::vars_os()
+        .find(|(name, _)| name.to_string_lossy().starts_with("GIT_"))
+    {
+        return Err(format!(
+            "Git identity environment override is forbidden: {}",
+            name.to_string_lossy()
+        ));
+    }
+    Ok(())
+}
+fn require_checkout_root(repo: &Path) -> Res {
+    let top = capture(Command::new("git").arg("-C").arg(repo)
+        .args(["rev-parse", "--show-toplevel"]))?;
+    let top = fs::canonicalize(top.trim())
+        .map_err(|e| format!("invalid Git toplevel: {e}"))?;
+    let expected = fs::canonicalize(repo)
+        .map_err(|e| format!("invalid expected checkout: {e}"))?;
+    if top != expected {
+        return Err("Git toplevel differs from expected app repository root".into());
+    }
+    Ok(())
+}
+
 fn verified_git_path(repo: &Path, path: &Path) -> Result<String, String> {
     let relative = path.strip_prefix(repo).map_err(|e| e.to_string())?;
     let rel = relative.to_str().ok_or("non-UTF8 git path")?.replace('\\', "/");
@@ -702,9 +734,8 @@ fn pinned_worktree_bytes(
         .arg("ls-tree").arg(pinned_head).arg("--").arg(&rel))?;
     let (header, listed) = tree_entry.trim_end_matches('\n')
         .split_once('\t').ok_or("missing or malformed Git tree entry")?;
-    if listed != rel ||
-       !(header.starts_with("100644 blob ") || header.starts_with("100755 blob ")) {
-        return Err(format!("Git HEAD path is not an ordinary blob: {rel}"));
+    if listed != rel || !header.starts_with("100644 blob ") {
+        return Err(format!("input is not ordinary committed 100644 blob: {rel}"));
     }
     // Check the immutable blob size BEFORE loading it into memory. An
     // attacker-controlled tracked file must never cause unbounded allocation.
@@ -779,6 +810,9 @@ fn plan(opts: &Opts) -> Res {
     let app = fs::canonicalize(opts.need("app")?).map_err(|e| format!("--app: {e}"))?;
     let name = app.file_name().ok_or("app dir has no name")?.to_string_lossy().into_owned();
     let repo = app.parent().and_then(Path::parent).ok_or("cannot find the app's repo")?;
+    reject_git_identity_overrides()?;
+    require_checkout_root(repo)?;
+    artifact_publish::require_complete(&repo.join("guest"), &name)?;
     let commit = git_head(repo).ok_or("app is not in a git checkout")?;
     if commit.len() != 40 || !commit.bytes().all(|b|
             b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
