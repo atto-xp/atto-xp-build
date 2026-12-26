@@ -1,0 +1,67 @@
+name: Native counter
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ['.github/workflows/native-counter.yml']
+permissions:
+  contents: read
+jobs:
+  counter:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos
+            host: macos-15
+            repo: atto-xp-desktop
+            sha: 630d656dcd041053bf2c674404aad029ab1514f3
+          - target: windows
+            host: windows-2025
+            repo: atto-xp-desktop
+            sha: 630d656dcd041053bf2c674404aad029ab1514f3
+          - target: ios-sim
+            host: macos-15
+            repo: atto-xp-ios
+            sha: a6738cf3802d2bed5bea256b5af95b31e64d7bb0
+          - target: android
+            host: ubuntu-24.04
+            repo: atto-xp-android
+            sha: 7a7090b16c08856ecfe958171233301f23e40daf
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build CLI and check counter inputs
+        run: |
+          set -euo pipefail
+          cargo build --locked --offline --manifest-path cli/Cargo.toml
+          repo="${{ matrix.repo }}"
+          git init -q "$repo"
+          git -C "$repo" fetch --depth=1 "https://github.com/atto-xp/$repo.git" "${{ matrix.sha }}"
+          git -C "$repo" -c core.autocrlf=false checkout -q --detach FETCH_HEAD
+          test "$(git -C "$repo" rev-parse HEAD)" = "${{ matrix.sha }}"
+          cd "$repo/vendor/attoxp/atto-xp-examples"
+          test "$(git hash-object --no-filters guest/counter.ll)" = cfb1504197ea1958b0e9a1d6f9ee23f0361a92ad
+          test "$(git hash-object --no-filters apps/counter/smoke.c)" = 18dad79c97ecde31156d5847b66e0bb6991393e5
+      - name: Start isolated Android emulator
+        if: matrix.target == 'android'
+        run: |
+          set -euo pipefail
+          sudo setfacl -m "u:$USER:rw" /dev/kvm
+          image='system-images;android-34;google_apis;x86_64'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "$image" 'platforms;android-34' 'cmake;3.22.1'
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n axp -k "$image"
+          nohup "$ANDROID_HOME/emulator/emulator" -avd axp -no-window -no-audio -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 </dev/null &
+          timeout 300 bash -c 'until [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do sleep 3; done'
+      - name: Exercise vendored counter through axp test
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/cli/target/debug:$PATH"
+          target="${{ matrix.target }}"
+          axp test --workspace . --target "$target" --app "${{ matrix.repo }}/vendor/attoxp/atto-xp-examples/apps/counter" | tee smoke.log
+          grep -F "AXP_SMOKE PASS app=counter target=$target revision=6 trace=58f1557c4d2a2656" smoke.log
