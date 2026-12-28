@@ -58,12 +58,13 @@ jobs:
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$sdk" --licenses > /dev/null || true
           "$sdk" "$image" 'platforms;android-34' 'cmake;3.22.1' emulator platform-tools > /dev/null
-          ANDROID_AVD_HOME="${ANDROID_AVD_HOME:-$HOME/.android/avd}"
+          export ANDROID_AVD_HOME="${ANDROID_AVD_HOME:-$HOME/.android/avd}"
           mkdir -p "$ANDROID_AVD_HOME"
           # -d pixel_5 + --force: non-interactive AVD creation (no custom-profile prompt).
           echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n axp -k "$image" -d pixel_5 --force
           # Pixel_5 defaults to ~6 GiB userdata; hosted runners have ~7 GiB free after SDK install.
-          avd_config="$ANDROID_AVD_HOME/axp.avd/config.ini"
+          avd_config="$(find "$ANDROID_AVD_HOME" "$HOME/.android" -maxdepth 3 -path '*axp.avd/config.ini' 2>/dev/null | head -1)"
+          if [ -z "$avd_config" ]; then echo "AVD config not found:"; find "$ANDROID_AVD_HOME" "$HOME/.android" -maxdepth 3 2>/dev/null | head -20; exit 1; fi
           sed -i '/^disk.dataPartition.size=/d' "$avd_config"
           printf '%s\n' 'disk.dataPartition.size=512M' >> "$avd_config"
           grep -F 'disk.dataPartition.size=512M' "$avd_config"
