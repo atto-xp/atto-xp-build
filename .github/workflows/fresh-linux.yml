@@ -1,0 +1,57 @@
+name: Fresh Linux starter
+on:
+  pull_request:
+    paths: ['cli/**', '.github/workflows/fresh-linux.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  starter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Fetch pinned public dependencies
+        run: |
+          set -euo pipefail
+          fetch_source() {
+            git init -q "$3"
+            git -C "$3" fetch --depth=1 "https://github.com/$1.git" "$2"
+            git -C "$3" checkout -q --detach FETCH_HEAD
+            test "$(git -C "$3" rev-parse HEAD)" = "$2"
+          }
+          fetch_source atto-lang/atto-source.llvm 932a000305babfb8119ed3c8deb879ee31280e1e compiler
+          fetch_source atto-xp/atto-xp-ui e6dd27d4afd03df0f9f59b97390de0206a4b3cef atto-xp-ui
+          fetch_source atto-xp/atto-xp-desktop 630d656dcd041053bf2c674404aad029ab1514f3 atto-xp-desktop
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-18 llvm-18-dev libgtk-4-dev xvfb xauth ninja-build
+      - name: Build production compiler
+        run: |
+          cmake -S compiler -B compiler/out -G Ninja -DLLVM_DIR="$(llvm-config-18 --cmakedir)" -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_C_COMPILER=clang-18 -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O0 -DNDEBUG" -DBUILD_TESTING=OFF
+          cmake --build compiler/out --target oreslang-llvmc -j 2
+      - name: Compile and launch fresh guest
+        run: |
+          set -euo pipefail
+          cargo build --locked --offline --manifest-path cli/Cargo.toml
+          export PATH="$PWD/cli/target/debug:$PATH" ATTOXP_WORKSPACE="$PWD"
+          export ATTOXP_COMPILER="$PWD/compiler/out/oreslang-llvmc"
+          pins=(--compiler-source-head "$(git -C compiler rev-parse HEAD)" --compiler-sha256 "$(sha256sum "$ATTOXP_COMPILER" | cut -d' ' -f1)")
+          axp new hello
+          cd hello
+          axp doctor
+          axp compile "${pins[@]}"
+          axp plan
+          axp build --guest-origin compiler "${pins[@]}"
+          test -x apps/hello/.axp/linux/hello
+          export GDK_BACKEND=x11 GSK_RENDERER=cairo
+          for action in test run; do
+            timeout 120 xvfb-run -a dbus-run-session -- env AXP_SMOKE=1 axp "$action" --guest-origin compiler "${pins[@]}" | tee "$action.log"
+            grep -Fx 'AXP_SMOKE PASS app=hello target=linux revision=2 trace=ebf1d6004e0b2a74' "$action.log"
+          done
+          echo 'invalid starter source' >> apps/hello/main.atto
+          if axp build --guest-origin compiler "${pins[@]}"; then exit 1; fi
