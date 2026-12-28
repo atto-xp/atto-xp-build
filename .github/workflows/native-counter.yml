@@ -58,6 +58,7 @@ jobs:
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$sdk" --licenses > /dev/null || true
           "$sdk" "$image" 'platforms;android-34' 'cmake;3.22.1' emulator platform-tools > /dev/null
+          ANDROID_AVD_HOME="${ANDROID_AVD_HOME:-$HOME/.android/avd}"
           mkdir -p "$ANDROID_AVD_HOME"
           # -d pixel_5 + --force: non-interactive AVD creation (no custom-profile prompt).
           echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n axp -k "$image" -d pixel_5 --force
