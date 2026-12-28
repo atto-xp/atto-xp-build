@@ -28,7 +28,7 @@ jobs:
             repo: atto-xp-android
             sha: 7a7090b16c08856ecfe958171233301f23e40daf
     runs-on: ${{ matrix.host }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
