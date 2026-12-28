@@ -1,0 +1,108 @@
+name: Native counter # four-platform vendored counter exercise
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ['.github/workflows/native-counter.yml']
+permissions:
+  contents: read
+jobs:
+  counter:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos
+            host: macos-15
+            repo: atto-xp-desktop
+            sha: 630d656dcd041053bf2c674404aad029ab1514f3
+          - target: windows
+            host: windows-2025
+            repo: atto-xp-desktop
+            sha: 630d656dcd041053bf2c674404aad029ab1514f3
+          - target: ios-sim
+            host: macos-15
+            repo: atto-xp-ios
+            sha: a6738cf3802d2bed5bea256b5af95b31e64d7bb0
+          - target: android
+            host: ubuntu-24.04
+            repo: atto-xp-android
+            sha: 7a7090b16c08856ecfe958171233301f23e40daf
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build CLI and check counter inputs
+        run: |
+          set -euo pipefail
+          cargo build --locked --offline --manifest-path cli/Cargo.toml
+          repo="${{ matrix.repo }}"
+          git init -q "$repo"
+          git -C "$repo" fetch --depth=1 "https://github.com/atto-xp/$repo.git" "${{ matrix.sha }}"
+          git -C "$repo" -c core.autocrlf=false checkout -q --detach FETCH_HEAD
+          test "$(git -C "$repo" rev-parse HEAD)" = "${{ matrix.sha }}"
+          cd "$repo/vendor/attoxp/atto-xp-examples"
+          test "$(git hash-object --no-filters guest/counter.ll)" = cfb1504197ea1958b0e9a1d6f9ee23f0361a92ad
+          test "$(git hash-object --no-filters apps/counter/smoke.c)" = 18dad79c97ecde31156d5847b66e0bb6991393e5
+      - name: Start isolated Android emulator
+        if: matrix.target == 'android'
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          sudo setfacl -m "u:$USER:rw" /dev/kvm
+          image='system-images;android-34;google_apis;x86_64'
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdk" --licenses > /dev/null || true
+          "$sdk" "$image" 'platforms;android-34' 'cmake;3.22.1' emulator platform-tools > /dev/null
+          export ANDROID_AVD_HOME="${ANDROID_AVD_HOME:-$HOME/.android/avd}"
+          mkdir -p "$ANDROID_AVD_HOME"
+          # -d pixel_5 + --force: non-interactive AVD creation (no custom-profile prompt).
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n axp -k "$image" -d pixel_5 --force
+          # Pixel_5 defaults to ~6 GiB userdata; hosted runners have ~7 GiB free after SDK install.
+          avd_config="$(find "$ANDROID_AVD_HOME" "$HOME/.android" -maxdepth 3 -path '*axp.avd/config.ini' 2>/dev/null | head -1)"
+          if [ -z "$avd_config" ]; then echo "AVD config not found:"; find "$ANDROID_AVD_HOME" "$HOME/.android" -maxdepth 3 2>/dev/null | head -20; exit 1; fi
+          sed -i '/^disk.dataPartition.size=/d' "$avd_config"
+          printf '%s\n' 'disk.dataPartition.size=512M' >> "$avd_config"
+          grep -F 'disk.dataPartition.size=512M' "$avd_config"
+          nohup "$ANDROID_HOME/emulator/emulator" -avd axp -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -partition-size 512 > "$RUNNER_TEMP/emulator.log" 2>&1 </dev/null &
+          emulator_pid=$!
+          adb="$ANDROID_HOME/platform-tools/adb"
+          for _ in $(seq 1 60); do
+            kill -0 "$emulator_pid" || { echo "emulator exited:"; cat "$RUNNER_TEMP/emulator.log"; exit 1; }
+            [ "$("$adb" get-state 2>/dev/null)" = device ] && break
+            sleep 2
+          done
+          for _ in $(seq 1 150); do
+            [ "$("$adb" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && break
+            sleep 4
+          done
+          if [ "$("$adb" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" != 1 ]; then
+            echo "emulator did not boot:"; cat "$RUNNER_TEMP/emulator.log"; exit 1
+          fi
+      - name: Pre-boot iOS Simulator
+        if: matrix.target == 'ios-sim'
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          device="$(xcrun simctl list devices available | grep -m1 -E 'iPhone' | grep -oE '[0-9A-F-]{36}')"
+          test -n "$device"
+          echo "AXP_SIM_UDID=$device" >> "$GITHUB_ENV"
+          xcrun simctl boot "$device" 2>/dev/null || true
+          # Poll with progress output: an unbounded `simctl bootstatus -b`
+          # produces no output and can stall the job on cold mac runners.
+          for _ in $(seq 1 40); do
+            if xcrun simctl bootstatus "$device" >/dev/null 2>&1; then echo "simulator booted"; break; fi
+            echo "waiting for simulator boot..."; sleep 15
+          done
+          xcrun simctl bootstatus "$device" >/dev/null
+      - name: Exercise vendored counter through axp test
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/cli/target/debug:$PATH"
+          target="${{ matrix.target }}"
+          axp test --workspace . --target "$target" --app "${{ matrix.repo }}/vendor/attoxp/atto-xp-examples/apps/counter" | tee smoke.log
+          grep -F "AXP_SMOKE PASS app=counter target=$target revision=6 trace=58f1557c4d2a2656" smoke.log
