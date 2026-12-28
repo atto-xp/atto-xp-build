@@ -83,6 +83,22 @@ jobs:
           if [ "$("$adb" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" != 1 ]; then
             echo "emulator did not boot:"; cat "$RUNNER_TEMP/emulator.log"; exit 1
           fi
+      - name: Pre-boot iOS Simulator
+        if: matrix.target == 'ios-sim'
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          device="$(xcrun simctl list devices available | grep -m1 -E 'iPhone' | grep -oE '[0-9A-F-]{36}')"
+          test -n "$device"
+          echo "AXP_SIM_UDID=$device" >> "$GITHUB_ENV"
+          xcrun simctl boot "$device" 2>/dev/null || true
+          # Poll with progress output: an unbounded `simctl bootstatus -b`
+          # produces no output and can stall the job on cold mac runners.
+          for _ in $(seq 1 40); do
+            if xcrun simctl bootstatus "$device" >/dev/null 2>&1; then echo "simulator booted"; break; fi
+            echo "waiting for simulator boot..."; sleep 15
+          done
+          xcrun simctl bootstatus "$device" >/dev/null
       - name: Exercise vendored counter through axp test
         run: |
           set -euo pipefail
