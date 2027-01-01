@@ -18,6 +18,12 @@ define module bundle_admission as
     return may_prepare(1,1,0,true,true,true,true,false) &&
       !may_prepare(1,1,0,true,true,true,true,true) &&
       !may_prepare(1,2,0,true,true,true,true,false) &&
-      !may_prepare(3,1,0,true,true,true,true,false);
+      !may_prepare(3,1,0,true,true,true,true,false) &&
+      may_prepare(2,1,0,true,true,true,true,false) &&
+      !may_prepare(1,1,1,true,true,true,true,false) &&
+      !may_prepare(1,1,0,false,true,true,true,false) &&
+      !may_prepare(1,1,0,true,false,true,true,false) &&
+      !may_prepare(1,1,0,true,true,false,true,false) &&
+      !may_prepare(1,1,0,true,true,true,false,false);
   }
 end
